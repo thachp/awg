@@ -1,0 +1,271 @@
+//! AWG's initial read-only, synthetic-data vertical slice.
+//! No patient registration or health-data submission is enabled.
+use serde_json::{json, Value};
+
+const PATIENT: &str = "demo-patient";
+const FHIR: &str = "http://loinc.org";
+
+fn patient_ref() -> Value {
+    json!({"reference": format!("Patient/{PATIENT}")})
+}
+
+pub fn pain(id: &str, time: &str, score: u8, site: &str) -> Result<Value, &'static str> {
+    if score > 10 {
+        return Err("Pain severity must be 0–10.");
+    }
+    Ok(json!({
+        "resourceType": "Observation", "id": id, "status": "final",
+        "category": [{"coding":[{"system":"http://terminology.hl7.org/CodeSystem/observation-category","code":"survey"}]}],
+        "code": {"coding":[{"system":FHIR,"code":"72514-3","display":"Pain severity - 0-10 verbal numeric rating"}]},
+        "subject": patient_ref(), "effectiveDateTime": time,
+        "valueQuantity":{"value":score, "unit":"score", "system":"http://unitsofmeasure.org","code":"{score}"},
+        "bodySite": {"text":site}
+    }))
+}
+
+pub fn blood_pressure(
+    id: &str,
+    time: &str,
+    systolic: u16,
+    diastolic: u16,
+) -> Result<Value, &'static str> {
+    if systolic == 0 || diastolic == 0 || diastolic >= systolic {
+        return Err("Check both blood pressure values.");
+    }
+    let component = |code: &str, value: u16| {
+        json!({
+            "code":{"coding":[{"system":FHIR,"code":code}]},
+            "valueQuantity":{"value":value,"unit":"mmHg","system":"http://unitsofmeasure.org","code":"mm[Hg]"}
+        })
+    };
+    Ok(json!({
+        "resourceType":"Observation","id":id,"status":"final",
+        "category":[{"coding":[{"system":"http://terminology.hl7.org/CodeSystem/observation-category","code":"vital-signs"}]}],
+        "code":{"coding":[{"system":FHIR,"code":"85354-9"}]},
+        "subject":patient_ref(),"effectiveDateTime":time,
+        "component":[component("8480-6",systolic),component("8462-4",diastolic)]
+    }))
+}
+
+pub fn condition(id: &str, label: &str, verification: &str) -> Result<Value, &'static str> {
+    if ![
+        "unconfirmed",
+        "provisional",
+        "differential",
+        "confirmed",
+        "refuted",
+        "entered-in-error",
+    ]
+    .contains(&verification)
+    {
+        return Err("Unknown condition verification status.");
+    }
+    let mut record = json!({
+        "resourceType":"Condition","id":id,"subject":patient_ref(),
+        "code":{"text":label},
+        "verificationStatus":{"coding":[{"system":"http://terminology.hl7.org/CodeSystem/condition-ver-status","code":verification}]}
+    });
+    if !["entered-in-error", "refuted"].contains(&verification) {
+        record["clinicalStatus"] = json!({"coding":[{"system":"http://terminology.hl7.org/CodeSystem/condition-clinical","code":"active"}]});
+    }
+    Ok(record)
+}
+
+pub fn sample_bundle() -> Value {
+    let records = vec![
+        json!({"resourceType":"Patient","id":PATIENT,"name":[{"text":"Sample patient"}]}),
+        condition("c-1", "Endometriosis", "unconfirmed").unwrap(),
+        condition("c-2", "Hypertension", "confirmed").unwrap(),
+        pain("p-1", "2026-12-27T14:00:00-08:00", 7, "Lower left pelvis").unwrap(),
+        pain("p-2", "2026-12-28T12:00:00-08:00", 4, "Lower left pelvis").unwrap(),
+        pain("p-3", "2026-12-29T09:00:00-08:00", 5, "Pelvis").unwrap(),
+        blood_pressure("bp-1", "2026-12-28T09:00:00-08:00", 134, 84).unwrap(),
+        blood_pressure("bp-2", "2026-12-29T08:00:00-08:00", 130, 82).unwrap(),
+    ];
+    json!({"resourceType":"Bundle","type":"collection","entry":records.into_iter().map(|r| json!({"resource":r})).collect::<Vec<_>>()})
+}
+
+/// Stateless JSON response MCP preview for a fixed, fictional dataset.
+/// Supports the 2025-era initialize handshake. No patient arguments or writes.
+pub fn demo_rpc(input: &Value) -> Option<Value> {
+    let id = input.get("id").cloned().unwrap_or(Value::Null);
+    let error = |code: i32, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
+    if input["jsonrpc"] != "2.0" || input["method"].as_str().is_none() {
+        return Some(error(-32600, "Invalid request"));
+    }
+    let method = input["method"].as_str().unwrap();
+    if input.get("id").is_none() {
+        return None;
+    }
+    if !id.is_string() && !id.is_number() {
+        return Some(error(-32600, "Invalid request id"));
+    }
+    let result = match method {
+        "initialize" => {
+            let version = input["params"]["protocolVersion"].as_str().unwrap_or("");
+            let negotiated = match version {
+                "2025-03-26" | "2025-06-18" | "2025-11-25" => version,
+                _ => "2025-11-25",
+            };
+            json!({"protocolVersion":negotiated,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"awg-synthetic-preview","version":"0.1.0"},"instructions":"Read-only fictional examples. Never submit real health information. No clinical record writing, authentication, or patient access."})
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools":[
+            {"name":"get_demo_records","description":"Return fictional AWG sample FHIR Bundle, never real patient data.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},
+            {"name":"get_demo_summary","description":"Return a summary of the fictional AWG sample dataset; not clinical advice.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}
+        ]}),
+        "tools/call" => {
+            let args = &input["params"]["arguments"];
+            if !args.is_null() && !args.as_object().is_some_and(|a| a.is_empty()) {
+                return Some(error(
+                    -32602,
+                    "This demo accepts no arguments or health information.",
+                ));
+            }
+            let payload = match input["params"]["name"].as_str() {
+                Some("get_demo_records") => json!({"synthetic":true,"bundle":sample_bundle()}),
+                Some("get_demo_summary") => {
+                    json!({"synthetic":true,"recordedObservations":5,"conditions":2,"latestPainScore":5,"latestBloodPressure":{"systolic":130,"diastolic":82,"unit":"mmHg"},"note":"Fictional sample; not a real patient's data."})
+                }
+                _ => return Some(error(-32602, "Unknown or disabled demo tool")),
+            };
+            json!({"content":[{"type":"text","text":payload.to_string()}],"isError":false})
+        }
+        _ => return Some(error(-32601, "Method not found")),
+    };
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+#[cfg(target_arch = "wasm32")]
+mod runtime {
+    use super::*;
+    use worker::*;
+    fn response(body: &str, content_type: &str, status: u16) -> Result<Response> {
+        let headers = Headers::new();
+        headers.set("Content-Type", content_type)?;
+        headers.set("Cache-Control", "no-store")?;
+        headers.set("X-Content-Type-Options", "nosniff")?;
+        headers.set("Referrer-Policy", "no-referrer")?;
+        headers.set(
+            "Permissions-Policy",
+            "camera=(), microphone=(), geolocation=()",
+        )?;
+        headers.set("Content-Security-Policy","default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")?;
+        Ok(Response::ok(body)?
+            .with_status(status)
+            .with_headers(headers))
+    }
+    #[event(fetch)]
+    pub async fn main(mut req: Request, _env: Env, _ctx: Context) -> Result<Response> {
+        let path = req.path();
+        if path == "/mcp" {
+            if req
+                .headers()
+                .get("Origin")?
+                .is_some_and(|origin| origin != "https://awg.dev")
+            {
+                return response("{\"error\":\"Origin rejected\"}", "application/json", 403);
+            }
+            if req.method() != Method::Post {
+                return response(
+                    "{\"error\":\"Use JSON-RPC POST; SSE and sessions disabled\"}",
+                    "application/json",
+                    405,
+                );
+            }
+            if !req.headers().get("Content-Type")?.is_some_and(|s| {
+                s.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            }) {
+                return response(
+                    "{\"error\":\"Expected application/json\"}",
+                    "application/json",
+                    415,
+                );
+            }
+            if req
+                .headers()
+                .get("Content-Length")?
+                .is_some_and(|s| s.parse::<usize>().unwrap_or(usize::MAX) > 65536)
+            {
+                return response("{\"error\":\"Request too large\"}", "application/json", 413);
+            }
+            let body = req.text().await?;
+            if body.len() > 65536 {
+                return response("{\"error\":\"Request too large\"}", "application/json", 413);
+            }
+            let input=match serde_json::from_str::<Value>(&body) {
+                Ok(v)=>v,
+                Err(_)=>return response("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}","application/json",400),
+            };
+            return match demo_rpc(&input) {
+                Some(v) => response(&v.to_string(), "application/json", 200),
+                None => Ok(Response::empty()?.with_status(202)),
+            };
+        }
+        if req.method() != Method::Get && req.method() != Method::Head {
+            return response(
+                "{\"error\":\"Read-only synthetic preview; health data submission is disabled.\"}",
+                "application/json",
+                405,
+            );
+        }
+        match path.as_str() {
+            "/" | "/dashboard" => response(include_str!("index.html"),"text/html; charset=utf-8",200),
+            "/styles.css" => response(include_str!("styles.css"),"text/css; charset=utf-8",200),
+            "/app.js" => response(include_str!("app.js"),"text/javascript; charset=utf-8",200),
+            "/api/demo/records" => response(&sample_bundle().to_string(),"application/fhir+json",200),
+            "/health" => response("{\"status\":\"ok\",\"mode\":\"synthetic-preview\",\"real_record_writes\":false,\"mcp_enabled\":true,\"mcp_mode\":\"synthetic-read-only\"}","application/json",200),
+            _ => response("Not found","text/plain; charset=utf-8",404),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pain_score_bounds() {
+        assert!(pain("x", "2026-12-30", 11, "").is_err());
+        assert_eq!(
+            pain("x", "2026-12-30", 0, "pelvis").unwrap()["valueQuantity"]["value"],
+            0
+        );
+    }
+    #[test]
+    fn blood_pressure_uses_components() {
+        let o = blood_pressure("x", "2026-12-30", 135, 88).unwrap();
+        assert!(o.get("valueQuantity").is_none());
+        assert_eq!(o["component"][1]["valueQuantity"]["value"], 88);
+        assert!(blood_pressure("x", "2026-12-30", 80, 120).is_err());
+    }
+    #[test]
+    fn condition_verification_not_inferred() {
+        let c = condition("x", "Endometriosis", "unconfirmed").unwrap();
+        assert_eq!(c["verificationStatus"]["coding"][0]["code"], "unconfirmed");
+        assert!(condition("x", "something", "ai-confirmed").is_err());
+    }
+    #[test]
+    fn demo_rpc_only_reads_fictional_data() {
+        let result = demo_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+        assert_eq!(result["result"]["tools"].as_array().unwrap().len(), 2);
+        let denied=demo_rpc(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"log_observation"}})).unwrap();
+        assert!(denied.get("error").is_some());
+        let args=demo_rpc(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_demo_records","arguments":{"patientId":"other"}}})).unwrap();
+        assert!(args.get("error").is_some());
+        assert!(demo_rpc(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
+    }
+    #[test]
+    fn sample_only() {
+        let b = sample_bundle();
+        assert_eq!(b["resourceType"], "Bundle");
+        for r in b["entry"].as_array().unwrap() {
+            if let Some(s) = r["resource"].get("subject") {
+                assert_eq!(s["reference"], "Patient/demo-patient");
+            }
+        }
+    }
+}
