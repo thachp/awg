@@ -48,7 +48,7 @@ class SchemaTest(unittest.TestCase):
         source=(Path(__file__).parents[1]/'src'/'storage.rs').read_text()
         import re
         base=re.search(r'const IMPORT_GATE:\s*&str\s*=\s*"([^"]+)";',source).group(1)
-        gate=base+" AND EXISTS(SELECT 1 FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND batch_id=?4 AND requester_client_id=?3 AND status='approved' AND (approval_mode='manual' OR EXISTS(SELECT 1 FROM patient_import_settings WHERE patient_id=?2 AND auto_import=1)))"
+        gate=base+" AND EXISTS(SELECT 1 FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND batch_id=?4 AND requester_client_id=?3 AND status='approved' AND (approval_mode='manual' OR COALESCE((SELECT auto_import FROM patient_import_settings WHERE patient_id=?2),1)=1))"
         snippets=re.findall(r'format!\("([^"]*\{gate\}[^"]*)"\)',source)
         insert=next(x for x in snippets if 'INSERT INTO resource_versions' in x and '?8' in x).replace('{gate}',gate)
         audit=next(x for x in snippets if "INSERT INTO audit_events" in x and "changes()=1" in x and "?6,'resource.create'" in x).replace('{gate}',gate)
@@ -77,7 +77,7 @@ class SchemaTest(unittest.TestCase):
         self.db.execute("INSERT INTO import_batches(patient_id,actor_subject,requester_client_id,batch_id,fixture,status) VALUES ('p1','user_test_a','client_a','batch3','sample-history-v1','approved')")
         commit('batch3')
         self.assertEqual(self.db.execute("SELECT inserted_count FROM import_batches WHERE batch_id='batch3'").fetchone()[0],0)
-    def test_auto_import_opt_in_and_opt_out(self):
+    def test_auto_import_default_on_and_opt_out(self):
         self.db.execute("INSERT INTO agent_grants(patient_id,actor_subject,client_id,can_read,can_record,approved_at) VALUES ('p1','user_test_a','client_a',1,1,'now')")
         self.db.execute("INSERT INTO import_batches(patient_id,actor_subject,requester_client_id,batch_id,fixture,status) VALUES ('p1','user_test_a','client_a','batch1','sample-history-v1','pending')")
         import re
@@ -86,15 +86,17 @@ class SchemaTest(unittest.TestCase):
         sql=next(x for x in re.findall(r'format!\("([^"]*\{IMPORT_GATE\}[^"]*)"\)',source) if "approval_mode='auto'" in x and "UPDATE import_batches" in x).replace('{IMPORT_GATE}',base)
         params=('user_test_a','p1','client_a','batch1')
         def status():return self.db.execute("SELECT status,approval_mode FROM import_batches WHERE batch_id='batch1'").fetchone()
-        self.db.execute(sql,params)
-        self.assertEqual(status(),('pending','manual'))
-        self.db.execute("INSERT INTO patient_import_settings(patient_id,auto_import) VALUES ('p2',1)")
-        self.db.execute(sql,params)
-        self.assertEqual(status(),('pending','manual'))
-        self.db.execute("INSERT INTO patient_import_settings(patient_id,auto_import) VALUES ('p1',1)")
+        self.db.execute("INSERT INTO patient_import_settings(patient_id,auto_import) VALUES ('p2',0)")
         self.db.execute(sql,params)
         self.assertEqual(status(),('approved','auto'))
-        gate=base+" AND EXISTS(SELECT 1 FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND batch_id=?4 AND requester_client_id=?3 AND status='approved' AND (approval_mode='manual' OR EXISTS(SELECT 1 FROM patient_import_settings WHERE patient_id=?2 AND auto_import=1)))"
+        self.db.execute("UPDATE import_batches SET status='pending',approval_mode='manual' WHERE batch_id='batch1'")
+        self.db.execute("INSERT INTO patient_import_settings(patient_id,auto_import) VALUES ('p1',0)")
+        self.db.execute(sql,params)
+        self.assertEqual(status(),('pending','manual'))
+        self.db.execute("UPDATE patient_import_settings SET auto_import=1 WHERE patient_id='p1'")
+        self.db.execute(sql,params)
+        self.assertEqual(status(),('approved','auto'))
+        gate=base+" AND EXISTS(SELECT 1 FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND batch_id=?4 AND requester_client_id=?3 AND status='approved' AND (approval_mode='manual' OR COALESCE((SELECT auto_import FROM patient_import_settings WHERE patient_id=?2),1)=1))"
         self.assertIsNotNone(self.db.execute("SELECT 1 WHERE "+gate,params).fetchone())
         self.db.execute("UPDATE patient_import_settings SET auto_import=0 WHERE patient_id='p1'")
         self.assertIsNone(self.db.execute("SELECT 1 WHERE "+gate,params).fetchone())
