@@ -164,23 +164,29 @@ mod runtime {
     // Verify a Clerk web-session token on the server. This endpoint never grants
     // clinical access; patient grants and audit storage are a later milestone.
     const CLERK_ISSUER: &str = "https://dashing-jaguar-4868.clerk.accounts.dev";
-    async fn verified_web_session(req: &Request) -> Result<bool> {
+    async fn verified_web_session(req: &Request) -> Result<&'static str> {
         use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
         let authorization = match req.headers().get("Authorization")? {
             Some(v) => v,
-            None => return Ok(false),
+            None => return Ok("missing_token"),
         };
         let token = match authorization.strip_prefix("Bearer ") {
             Some(v) if !v.is_empty() && v.len() <= 16384 => v,
-            _ => return Ok(false),
+            _ => return Ok("invalid_bearer"),
         };
         let head = match decode_header(token) {
-            Ok(h) if h.alg == Algorithm::RS256 => h,
-            _ => return Ok(false),
+            Ok(h)
+                if h.alg == Algorithm::RS256
+                    && h.crit.as_ref().is_none_or(|c| c.is_empty())
+                    && h.enc.is_none() =>
+            {
+                h
+            }
+            _ => return Ok("invalid_token_header"),
         };
         let kid = match head.kid.as_deref() {
             Some(k) if !k.is_empty() && k.len() < 256 => k,
-            _ => return Ok(false),
+            _ => return Ok("missing_signing_key_id"),
         };
         let url = Url::parse(&format!("{CLERK_ISSUER}/.well-known/jwks.json"))?;
         let mut resp = Fetch::Url(url).send().await?;
@@ -196,13 +202,15 @@ mod runtime {
                     && (k["use"].is_null() || k["use"] == "sig")
             })
         });
-        let Some(key) = key else { return Ok(false) };
+        let Some(key) = key else {
+            return Ok("unknown_signing_key");
+        };
         let (Some(n), Some(e)) = (key["n"].as_str(), key["e"].as_str()) else {
-            return Ok(false);
+            return Ok("invalid_public_key");
         };
         let decoding = match DecodingKey::from_rsa_components(n, e) {
             Ok(v) => v,
-            Err(_) => return Ok(false),
+            Err(_) => return Ok("invalid_public_key"),
         };
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[CLERK_ISSUER]);
@@ -215,22 +223,47 @@ mod runtime {
         validation.validate_aud = false;
         let claims = match decode::<Value>(token, &decoding, &validation) {
             Ok(v) => v.claims,
-            Err(_) => return Ok(false),
+            Err(e) => {
+                use jsonwebtoken::errors::ErrorKind;
+                return Ok(match e.kind() {
+                    ErrorKind::MissingRequiredClaim(claim) if claim == "nbf" => "missing_nbf",
+                    ErrorKind::MissingRequiredClaim(_) => "missing_claim",
+                    ErrorKind::ExpiredSignature => "expired_token",
+                    ErrorKind::ImmatureSignature => "not_yet_valid",
+                    ErrorKind::InvalidIssuer => "invalid_issuer",
+                    ErrorKind::InvalidSignature => "invalid_signature",
+                    _ => "invalid_token",
+                });
+            }
         };
         let aud_ok = claims.get("aud").is_none()
             || claims["aud"] == "https://awg.dev"
             || claims["aud"]
                 .as_array()
                 .is_some_and(|values| values.iter().any(|v| v == "https://awg.dev"));
-        Ok(aud_ok
-            && claims["azp"] == "https://awg.dev"
-            && claims["sts"] != "pending"
-            && claims["sub"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("user_"))
-            && claims["sid"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("sess_")))
+
+        if !aud_ok {
+            return Ok("invalid_audience");
+        }
+        if claims["azp"] != "https://awg.dev" {
+            return Ok("invalid_authorized_party");
+        }
+        if claims["sts"] == "pending" {
+            return Ok("pending_account");
+        }
+        if !claims["sub"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("user_"))
+        {
+            return Ok("missing_user_identity");
+        }
+        if !claims["sid"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("sess_"))
+        {
+            return Ok("missing_session_identity");
+        }
+        Ok("verified")
     }
 
     #[event(fetch)]
@@ -248,12 +281,16 @@ mod runtime {
                 return response(r#"{"error":"Origin rejected"}"#, "application/json", 403);
             }
             return match verified_web_session(&req).await {
-                Ok(true) => response(
+                Ok("verified") => response(
                     r#"{"authenticated":true,"clinicalAccess":false}"#,
                     "application/json",
                     200,
                 ),
-                Ok(false) => response(r#"{"authenticated":false}"#, "application/json", 401),
+                Ok(code) => response(
+                    &json!({"authenticated":false,"code":code}).to_string(),
+                    "application/json",
+                    401,
+                ),
                 Err(_) => response(
                     r#"{"error":"Identity verification unavailable"}"#,
                     "application/json",
@@ -330,6 +367,13 @@ mod runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clerk_header_allows_numeric_extension_without_bypassing_rs256() {
+        let h = jsonwebtoken::decode_header("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InN5bnRoZXRpYy10ZXN0LWtleSIsIm9pYXQiOjE3ODAwMDAwMDB9.e30.eA").expect("Clerk numeric extension must parse");
+        assert_eq!(h.alg, jsonwebtoken::Algorithm::RS256);
+        assert_eq!(h.kid.as_deref(), Some("synthetic-test-key"));
+        // This is a synthetic unsigned fixture: parsing a header alone grants no access.
+    }
     #[test]
     fn pain_score_bounds() {
         assert!(pain("x", "2026-12-30", 11, "").is_err());

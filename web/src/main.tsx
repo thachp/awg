@@ -37,7 +37,7 @@ const publishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | un
 
 function SessionStatus() {
   const {getToken, isSignedIn} = useAuth();
-  const [status, setStatus] = useState<'checking'|'verified'|'failed'>('checking');
+  const [status, setStatus] = useState<string>('checking');
   useEffect(()=>{
     if(!isSignedIn)return;
     let active=true;
@@ -46,12 +46,12 @@ function SessionStatus() {
         const token=await getToken();
         if(!token) throw Error('No session');
         const result=await fetch('/api/session',{headers:{Authorization:'Bearer '+token},cache:'no-store'});
-        if(active)setStatus(result.ok?'verified':'failed');
+        if(active) { const body=await result.json().catch(()=>({})); setStatus(result.ok?'verified':typeof body.code==='string'?body.code:'service_unavailable'); }
       }catch{if(active)setStatus('failed');}
     })();
     return ()=>{active=false;};
   },[getToken,isSignedIn]);
-  return <span className="badge" role="status">{status==='verified'?'Session verified':status==='checking'?'Verifying…':'Session unverified'}</span>;
+  return <span className="badge" role="status">{status==='verified'?'Session verified':status==='checking'?'Verifying…':'Session unverified (' + status + ')'}</span>;
 }
 
 function AuthControls() {
