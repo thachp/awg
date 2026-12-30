@@ -358,6 +358,7 @@ mod runtime {
             "/terms" | "/terms-of-service" => response(include_str!("../web/pages/terms.html"),"text/html; charset=utf-8",200),
             "/privacy" | "/privacy-policy" => response(include_str!("../web/pages/privacy.html"),"text/html; charset=utf-8",200),
             "/dashboard" => response(include_str!("../web/dist/index.html"),"text/html; charset=utf-8",200),
+            "/assets/connect.js" => response(include_str!("../web/pages/connect.js"),"text/javascript; charset=utf-8",200),
             "/assets/style.css" => response(include_str!("../web/dist/assets/style.css"),"text/css; charset=utf-8",200),
             "/assets/app.js" => response(include_str!("../web/dist/assets/app.js"),"text/javascript; charset=utf-8",200),
             "/api/demo/records" => response(&sample_bundle().to_string(),"application/fhir+json",200),
