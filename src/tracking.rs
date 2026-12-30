@@ -185,6 +185,132 @@ pub fn import_candidates(patient: &str) -> (Vec<Value>, Vec<Value>) {
     }
     (valid, flagged)
 }
+// A second fixed fixture exercises timestamp validation, units, conflicts and duplicates.
+const MESSY: &str = "2026-12-18T08:00:00-08:00,weight,154,lb
+2026-12-18T09:00:00-08:00,pain,7,score
+2026-12-18T09:00:00-08:00,pain,7,score
+2026-12-18T10:00:00-08:00,bp,128/80,mmHg
+2026-12-18T10:00:00-08:00,bp,145/90,mmHg
+2026-02-30T08:00:00-08:00,weight,70,kg
+2026-12-18T12:00:00,temperature,98.6,F
+2026-12-18T13:00:00-08:00,pain,15,score
+2026-12-18T14:00:00-08:00,temperature,98.6,F
+2026-12-18T15:00:00-08:00,weight,75,unknown
+2026-12-18T16:00:00-08:00,height,65,in";
+pub fn messy_candidates(patient: &str) -> (Vec<Value>, Vec<Value>) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut entries: BTreeMap<(String, String), (usize, Value)> = BTreeMap::new();
+    let mut conflicts = BTreeSet::new();
+    let mut flagged = vec![];
+    for (index, line) in MESSY.lines().enumerate() {
+        let row = index + 1;
+        let fields = line.split(',').collect::<Vec<_>>();
+        let err = |reason: &str| json!({"row":row,"reason":reason});
+        if fields.len() != 4 {
+            flagged.push(err("Malformed row"));
+            continue;
+        }
+        let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(fields[0]) else {
+            flagged.push(err("Missing timezone or invalid timestamp; excluded"));
+            continue;
+        };
+        let when = parsed.to_utc().to_rfc3339();
+        let kind = fields[1];
+        let val = fields[2];
+        let unit = fields[3];
+        let id = format!("fixture-messy-v1-{row}");
+        let mut r = match kind {
+            "pain" if unit == "score" => match val
+                .parse::<u8>()
+                .ok()
+                .and_then(|v| pain(&id, &when, v, "Fictional location").ok())
+            {
+                Some(r) => r,
+                None => {
+                    flagged.push(err("Invalid pain score; excluded"));
+                    continue;
+                }
+            },
+            "bp" if unit == "mmHg" => match val.split_once('/').and_then(|(a, b)| {
+                blood_pressure(&id, &when, a.parse().ok()?, b.parse().ok()?).ok()
+            }) {
+                Some(r) => r,
+                None => {
+                    flagged.push(err("Invalid blood pressure; excluded"));
+                    continue;
+                }
+            },
+            "weight" | "height" | "temperature" => {
+                let Some(n) = val.parse::<f64>().ok().filter(|v| v.is_finite()) else {
+                    flagged.push(err("Invalid numeric value; excluded"));
+                    continue;
+                };
+                let normalized = match (kind, unit) {
+                    ("weight", "kg") => Some(n),
+                    ("weight", "lb") => Some(n * 0.45359237),
+                    ("height", "cm") => Some(n),
+                    ("height", "in") => Some(n * 2.54),
+                    ("temperature", "Cel") => Some(n),
+                    ("temperature", "F") => Some((n - 32.0) * 5.0 / 9.0),
+                    _ => None,
+                };
+                let Some(n) = normalized.filter(|n| *n > 0.0 && *n < 1000.0) else {
+                    flagged.push(err("Unknown unit or invalid measurement; excluded"));
+                    continue;
+                };
+                let mut r = sample(kind, &id, &when, patient).unwrap();
+                r["valueQuantity"]["value"] = json!((n * 100.0).round() / 100.0);
+                r
+            }
+            _ => {
+                flagged.push(err("Unsupported event type or unit; excluded"));
+                continue;
+            }
+        };
+        r["subject"] = json!({"reference":format!("Patient/{patient}")});
+        r["meta"] =
+            json!({"tag":[{"system":"https://awg.dev/codes/data-mode","code":"synthetic"}]});
+        r["identifier"] = json!([{"system":"https://awg.dev/import/sample-messy-v1","value":id}]);
+        let key = (when.clone(), kind.to_string());
+        if conflicts.contains(&key) {
+            flagged.push(err("Conflicting readings at same time; excluded"));
+            continue;
+        }
+        if let Some((old_row, old)) = entries.get(&key) {
+            let same = old["record"]["valueQuantity"] == r["valueQuantity"]
+                && old["record"]["component"] == r["component"];
+            if same {
+                flagged.push(err("Exact duplicate source row; skipped"));
+                continue;
+            }
+            flagged.push(
+                json!({"row":old_row,"reason":"Conflicting readings at same time; excluded"}),
+            );
+            flagged.push(err("Conflicting readings at same time; excluded"));
+            entries.remove(&key);
+            conflicts.insert(key);
+            continue;
+        }
+        entries.insert(
+            key,
+            (
+                row,
+                json!({"row":row,"kind":kind,"effective_at":when,"record":r}),
+            ),
+        );
+    }
+    let mut valid = entries.into_values().map(|(_, v)| v).collect::<Vec<_>>();
+    valid.sort_by_key(|v| v["row"].as_u64().unwrap_or(0));
+    flagged.sort_by_key(|v| v["row"].as_u64().unwrap_or(0));
+    (valid, flagged)
+}
+pub fn fixture_candidates(patient: &str, variant: &str) -> (Vec<Value>, Vec<Value>) {
+    if variant == "messy" {
+        messy_candidates(patient)
+    } else {
+        import_candidates(patient)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +346,21 @@ mod tests {
                 [0]["code"],
             "unconfirmed"
         );
+    }
+    #[test]
+    fn messy_fixture_flags_conflicts_and_normalizes_units() {
+        let (v, f) = messy_candidates("p");
+        assert_eq!(v.len(), 4);
+        assert_eq!(f.len(), 7);
+        assert_eq!(v[0]["record"]["valueQuantity"]["code"], "kg");
+        assert_eq!(v[0]["record"]["valueQuantity"]["value"], 69.85);
+        assert!(f
+            .iter()
+            .any(|r| r["reason"].as_str().unwrap().contains("Conflicting")));
+        assert!(f
+            .iter()
+            .any(|r| r["reason"].as_str().unwrap().contains("duplicate")));
+        assert_eq!(v[2]["record"]["valueQuantity"]["value"], 37.0);
     }
     #[test]
     fn import_never_invents_missing_timestamp() {

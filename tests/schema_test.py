@@ -11,6 +11,7 @@ class SchemaTest(unittest.TestCase):
         self.db.executescript((Path(__file__).parents[1]/"migrations"/"0002_agent_grants.sql").read_text())
         self.db.executescript((Path(__file__).parents[1]/"migrations"/"0003_synthetic_import.sql").read_text())
         self.db.executescript((Path(__file__).parents[1]/"migrations"/"0004_auto_import.sql").read_text())
+        self.db.executescript((Path(__file__).parents[1]/"migrations"/"0005_tracker_and_import_variant.sql").read_text())
         self.db.execute("INSERT INTO patients(id,owner_subject) VALUES ('p1','user_test_a'),('p2','user_test_b')")
         self.db.execute("INSERT INTO patient_grants VALUES ('p1','user_test_a','owner',1,1,NULL),('p2','user_test_b','owner',1,1,NULL)")
     def grant_read(self,subject,patient):

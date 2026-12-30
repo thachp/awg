@@ -1,5 +1,5 @@
 //! Account-isolated fictional workspace. No free-form health input.
-use crate::{demo_rpc, tracking};
+use crate::{demo_rpc, report, tracking};
 use serde_json::{json, Value};
 use worker::{
     d1::{D1Database, D1PreparedStatement},
@@ -56,7 +56,7 @@ async fn read(db: &D1Database, actor: &str, p: &str, client: Option<&str>) -> Re
     let source = if client.is_some() { "mcp" } else { "web" };
     let results=db.batch(vec![
  q(db,&format!("INSERT INTO audit_events(actor_subject,patient_id,source,operation,outcome) SELECT ?1,?2,?4,'resource.read','success' WHERE {gate}"),&[actor,p,c,source])?,
- q(db,&format!("SELECT resource_json FROM resource_versions WHERE patient_id=?2 AND {gate} ORDER BY effective_at DESC LIMIT 100"),&[actor,p,c])?,
+ q(db,&format!("SELECT resource_json FROM resource_versions WHERE patient_id=?2 AND {gate} ORDER BY julianday(effective_at) DESC, recorded_at DESC LIMIT 100"),&[actor,p,c])?,
  q(db,&format!("SELECT 1 AS permitted WHERE {gate}"),&[actor,p,c])?
  ]).await?;
     if results[2].results::<Value>()?.is_empty() {
@@ -125,20 +125,24 @@ async fn workspace(db: &D1Database, actor: &str) -> Result<Value> {
     audit(db, actor, &p, "web", "audit.read", "success").await?;
     let audit=q(db,"SELECT at,source,operation,outcome FROM audit_events WHERE patient_id=?2 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL) ORDER BY id DESC LIMIT 30",&[actor,&p])?.all().await?.results::<Value>()?;
     let clients=q(db,"SELECT client_id,can_read,can_record,approved_at,revoked_at FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL)",&[actor,&p])?.all().await?.results::<Value>()?;
-    let mut imports=q(db,"SELECT batch_id,status,requester_client_id,inserted_count,created_at,approval_mode FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL) ORDER BY created_at DESC LIMIT 20",&[actor,&p])?.all().await?.results::<Value>()?;
-    let (mut candidates, flagged) = tracking::import_candidates(&p);
-    for candidate in &mut candidates {
-        let id = candidate["record"]["id"].as_str().unwrap();
-        let duplicate=q(db,"SELECT 1 AS found FROM resource_versions WHERE patient_id=?2 AND resource_id=?3 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL)",&[actor,&p,id])?.first::<Value>(None).await?.is_some();
-        candidate["duplicate"] = json!(duplicate);
-    }
+    let mut imports=q(db,"SELECT batch_id,status,requester_client_id,inserted_count,created_at,approval_mode,variant FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL) ORDER BY created_at DESC LIMIT 20",&[actor,&p])?.all().await?.results::<Value>()?;
+    let known = r["records"].as_array().cloned().unwrap_or_default();
+    let ids=q(db,"SELECT resource_id FROM resource_versions WHERE patient_id=?2 AND (resource_id LIKE 'fixture-history-v1-%' OR resource_id LIKE 'fixture-messy-v1-%') AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL)",&[actor,&p])?.all().await?.results::<Value>()?;
     for batch in &mut imports {
+        let (mut candidates, flagged) =
+            tracking::fixture_candidates(&p, batch["variant"].as_str().unwrap_or("basic"));
+        for candidate in &mut candidates {
+            let id = candidate["record"]["id"].as_str().unwrap();
+            candidate["duplicate"] = json!(ids.iter().any(|r| r["resource_id"] == id));
+        }
         batch["candidates"] = json!(candidates);
         batch["flagged"] = json!(flagged);
     }
+    let preferences=q(db,"SELECT tracker,visible FROM tracker_preferences WHERE patient_id=?2 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL)",&[actor,&p])?.all().await?.results::<Value>()?;
+    let report = report::summarize(&known);
     let auto_import=q(db,"SELECT auto_import FROM patient_import_settings WHERE patient_id=?2 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_read=1 AND revoked_at IS NULL)",&[actor,&p])?.first::<i64>(Some("auto_import")).await?.unwrap_or(1)==1;
     Ok(
-        json!({"profile":true,"synthetic":true,"records":r["records"],"audit":audit,"clients":clients,"imports":imports,"autoImport":auto_import}),
+        json!({"profile":true,"synthetic":true,"records":r["records"],"audit":audit,"clients":clients,"imports":imports,"autoImport":auto_import,"report":report,"trackerPreferences":preferences}),
     )
 }
 pub async fn web(req: &mut Request, db: &D1Database, actor: &str) -> Result<(u16, Value)> {
@@ -193,6 +197,20 @@ pub async fn web(req: &mut Request, db: &D1Database, actor: &str) -> Result<(u16
                 return Ok((400, r));
             }
         }
+        "set_tracker" if v.as_object().is_some_and(|o| o.len() == 3) => {
+            let tracker = v["tracker"].as_str().unwrap_or("");
+            let Some(visible) = v["visible"].as_bool() else {
+                return Ok((400, json!({"error":"Explicit boolean required"})));
+            };
+            if !report::TRACKERS.contains(&tracker) {
+                return Ok((400, json!({"error":"Unknown tracker"})));
+            }
+            let setting = if visible { "1" } else { "0" };
+            db.batch(vec![
+             q(db,"INSERT INTO tracker_preferences(patient_id,tracker,visible) SELECT ?2,?3,CAST(?4 AS INTEGER) WHERE EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_record=1 AND revoked_at IS NULL) ON CONFLICT(patient_id,tracker) DO UPDATE SET visible=excluded.visible",&[actor,&p,tracker,setting])?,
+             q(db,"INSERT INTO tracker_preference_events(patient_id,actor_subject,tracker,visible) SELECT ?2,?1,?3,CAST(?4 AS INTEGER) WHERE changes()=1",&[actor,&p,tracker,setting])?
+          ]).await?;
+        }
         "set_auto_import" if v.as_object().is_some_and(|o| o.len() == 2) => {
             let Some(enabled) = v["enabled"].as_bool() else {
                 return Ok((400, json!({"error":"Explicit boolean required"})));
@@ -203,15 +221,36 @@ pub async fn web(req: &mut Request, db: &D1Database, actor: &str) -> Result<(u16
               q(db,"INSERT INTO import_setting_events(patient_id,actor_subject,auto_import) SELECT ?2,?1,CAST(?3 AS INTEGER) WHERE changes()=1",&[actor,&p,setting])?
             ]).await?;
         }
-        "auto_import" if v.as_object().is_some_and(|o| o.len() == 2) => {
-            let r = auto_import(db, actor, &p, None, v["batchId"].as_str().unwrap_or("")).await?;
+        "auto_import"
+            if v.as_object()
+                .is_some_and(|o| o.len() == 2 || (o.len() == 3 && o.contains_key("variant"))) =>
+        {
+            let r = auto_import(
+                db,
+                actor,
+                &p,
+                None,
+                v["batchId"].as_str().unwrap_or(""),
+                v["variant"].as_str().unwrap_or("basic"),
+            )
+            .await?;
             if r.get("error").is_some() {
                 return Ok((400, r));
             }
         }
-        "preview_import" if v.as_object().is_some_and(|o| o.len() == 2) => {
-            let r =
-                preview_import(db, actor, &p, None, v["batchId"].as_str().unwrap_or("")).await?;
+        "preview_import"
+            if v.as_object()
+                .is_some_and(|o| o.len() == 2 || (o.len() == 3 && o.contains_key("variant"))) =>
+        {
+            let r = preview_import(
+                db,
+                actor,
+                &p,
+                None,
+                v["batchId"].as_str().unwrap_or(""),
+                v["variant"].as_str().unwrap_or("basic"),
+            )
+            .await?;
             if r.get("error").is_some() {
                 return Ok((400, r));
             }
@@ -323,6 +362,7 @@ pub async fn mcp(db: &D1Database, identity: &Value, input: &Value) -> Result<Opt
         ] {
             tools.push(json!({"name":name,"description":format!("{desc} Never submit real health information."),"inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":kinds},"idempotencyKey":{"type":"string","description":"A new random UUID; reuse on retry."}},"required":["kind","idempotencyKey"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}}));
         }
+        tools.push(json!({"name":"get_test_report","description":"Generate a private fictional care report with descriptive trends, recorded conditions, medication counts and full included timeline. Not medical advice.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false}}));
         tools.extend(import_tools());
         return Ok(Some(
             json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools}}),
@@ -344,6 +384,16 @@ pub async fn mcp(db: &D1Database, identity: &Value, input: &Value) -> Result<Opt
     db.batch(vec![q(db,"INSERT INTO agent_grants(patient_id,actor_subject,client_id) VALUES (?2,?1,?3) ON CONFLICT DO NOTHING",&[actor,&p,client])?,q(db,"INSERT INTO agent_access_events(actor_subject,patient_id,client_id,operation,outcome) SELECT ?1,?2,?3,'requested','success' WHERE changes()=1",&[actor,&p,client])?]).await?;
     let args = &input["params"]["arguments"];
     let v = match input["params"]["name"].as_str() {
+        Some("get_test_report")
+            if args.is_null() || args.as_object().is_some_and(|o| o.is_empty()) =>
+        {
+            let r = read(db, actor, &p, Some(client)).await?;
+            if r.get("error").is_some() {
+                r
+            } else {
+                report::summarize(r["records"].as_array().map(Vec::as_slice).unwrap_or(&[]))
+            }
+        }
         Some("get_my_test_records")
             if args.is_null() || args.as_object().is_some_and(|o| o.is_empty()) =>
         {
@@ -380,23 +430,33 @@ pub async fn mcp(db: &D1Database, identity: &Value, input: &Value) -> Result<Opt
                 .await?
             }
         }
-        Some("import_test_journal") if args.as_object().is_some_and(|o| o.len() == 1) => {
+        Some("import_test_journal")
+            if args
+                .as_object()
+                .is_some_and(|o| o.len() == 1 || (o.len() == 2 && o.contains_key("variant"))) =>
+        {
             auto_import(
                 db,
                 actor,
                 &p,
                 Some(client),
                 args["batchId"].as_str().unwrap_or(""),
+                args["variant"].as_str().unwrap_or("basic"),
             )
             .await?
         }
-        Some("preview_test_import") if args.as_object().is_some_and(|o| o.len() == 1) => {
+        Some("preview_test_import")
+            if args
+                .as_object()
+                .is_some_and(|o| o.len() == 1 || (o.len() == 2 && o.contains_key("variant"))) =>
+        {
             preview_import(
                 db,
                 actor,
                 &p,
                 Some(client),
                 args["batchId"].as_str().unwrap_or(""),
+                args["variant"].as_str().unwrap_or("basic"),
             )
             .await?
         }
@@ -422,7 +482,11 @@ pub async fn mcp(db: &D1Database, identity: &Value, input: &Value) -> Result<Opt
 }
 
 fn import_tools() -> Vec<Value> {
-    ["preview_test_import","commit_test_import","import_test_journal"].into_iter().map(|name|json!({"name":name,"description":if name=="preview_test_import"{"Preview a fixed fictional historical journal. Excludes uncertain rows and identifies existing sample records. No health records are written. Use the dashboard to review and approve."}else if name=="import_test_journal"{"Import the fixed fictional journal in one step when auto-import is enabled for the fictional workspace. Otherwise create a preview for review. Exclude incomplete rows; skip duplicates."}else{"Commit the reviewed fictional import after the owner explicitly approves it on the dashboard. Repeated imports do not duplicate records."},"inputSchema":{"type":"object","properties":{"batchId":{"type":"string","description":"Random UUID for a new preview; reuse the same UUID to commit."}},"required":["batchId"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}})).collect()
+    ["preview_test_import","commit_test_import","import_test_journal"].into_iter().map(|name|{
+ let mut properties=json!({"batchId":{"type":"string","description":"Random UUID for a new preview; reuse the same UUID to commit."}});
+ if name!="commit_test_import"{properties["variant"]=json!({"type":"string","enum":["basic","messy"],"description":"Choose a fixed fictional history; messy includes invalid dates, conflicting readings and unit conversions.","default":"basic"});}
+ json!({"name":name,"description":if name=="preview_test_import"{"Preview a fixed fictional historical journal. Exclude uncertain rows; no health records are written."}else if name=="import_test_journal"{"Import the fictional journal in one step when auto-import is enabled; otherwise preview. Skip duplicates and exclude invalid or conflicting rows."}else{"Commit the reviewed fictional import after owner approval. Repeated imports do not duplicate records."},"inputSchema":{"type":"object","properties":properties,"required":["batchId"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}})
+ }).collect()
 }
 const IMPORT_GATE:&str="EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND can_record=1 AND role='owner' AND revoked_at IS NULL) AND (?3='' OR EXISTS(SELECT 1 FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND client_id=?3 AND can_read=1 AND can_record=1 AND approved_at IS NOT NULL AND revoked_at IS NULL))";
 async fn preview_import(
@@ -431,29 +495,33 @@ async fn preview_import(
     p: &str,
     client: Option<&str>,
     batch: &str,
+    variant: &str,
 ) -> Result<Value> {
-    if !valid_key(batch) {
+    if !valid_key(batch) || !["basic", "messy"].contains(&variant) {
         return Ok(json!({"error":"A random UUID is required"}));
     }
     let c = client.unwrap_or("");
     let source = if client.is_some() { "mcp" } else { "web" };
     let rows=db.batch(vec![
- q(db,&format!("INSERT INTO import_batches(patient_id,actor_subject,requester_client_id,batch_id,fixture,status) SELECT ?2,?1,?3,?4,'sample-history-v1','pending' WHERE {IMPORT_GATE} ON CONFLICT DO NOTHING"),&[actor,p,c,batch])?,
+ q(db,&format!("INSERT INTO import_batches(patient_id,actor_subject,requester_client_id,batch_id,fixture,status,variant) SELECT ?2,?1,?3,?4,'sample-history-v1','pending',?5 WHERE {IMPORT_GATE} ON CONFLICT DO NOTHING"),&[actor,p,c,batch,variant])?,
  q(db,&format!("INSERT INTO import_events(patient_id,actor_subject,batch_id,source,operation,outcome) SELECT ?2,?1,?4,?5,'preview','success' WHERE changes()=1 AND {IMPORT_GATE}"),&[actor,p,c,batch,source])?,
- q(db,&format!("SELECT status FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND requester_client_id=?3 AND batch_id=?4 AND {IMPORT_GATE}"),&[actor,p,c,batch])?
+ q(db,&format!("SELECT status,variant FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND requester_client_id=?3 AND batch_id=?4 AND {IMPORT_GATE}"),&[actor,p,c,batch])?
  ]).await?;
     let status = rows[2].results::<Value>()?;
     if status.is_empty() {
         return Ok(json!({"error":"Access denied"}));
     }
-    let (mut candidates, flagged) = tracking::import_candidates(p);
+    if status[0]["variant"] != variant {
+        return Ok(json!({"error":"Batch ID belongs to a different fixture"}));
+    }
+    let (mut candidates, flagged) = tracking::fixture_candidates(p, variant);
     for entry in &mut candidates {
         let id = entry["record"]["id"].as_str().unwrap();
         let exists=q(db,&format!("SELECT 1 AS found FROM resource_versions WHERE patient_id=?2 AND resource_id=?4 AND {IMPORT_GATE}"),&[actor,p,c,id])?.first::<Value>(None).await?.is_some();
         entry["duplicate"] = json!(exists);
     }
     Ok(
-        json!({"synthetic":true,"batchId":batch,"status":status[0]["status"],"candidates":candidates,"flagged":flagged,"next":"Review and approve this batch on https://awg.dev/dashboard before committing."}),
+        json!({"synthetic":true,"batchId":batch,"status":status[0]["status"],"variant":variant,"candidates":candidates,"flagged":flagged,"next":"Review and approve this batch on https://awg.dev/dashboard before committing."}),
     )
 }
 async fn commit_import(
@@ -469,7 +537,9 @@ async fn commit_import(
     let c = client.unwrap_or("");
     let source = if client.is_some() { "mcp" } else { "web" };
     let gate=format!("{IMPORT_GATE} AND EXISTS(SELECT 1 FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND batch_id=?4 AND requester_client_id=?3 AND status='approved' AND (approval_mode='manual' OR COALESCE((SELECT auto_import FROM patient_import_settings WHERE patient_id=?2),1)=1))");
-    let (candidates, flagged) = tracking::import_candidates(p);
+    let Some(batch_row)=q(db,&format!("SELECT variant FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND requester_client_id=?3 AND batch_id=?4 AND {IMPORT_GATE}"),&[actor,p,c,batch])?.first::<Value>(None).await? else{return Ok(json!({"error":"Import not found or access denied"}))};
+    let variant = batch_row["variant"].as_str().unwrap_or("basic");
+    let (candidates, flagged) = tracking::fixture_candidates(p, variant);
     let mut statements = vec![];
     // In the same D1 batch as authorization and writes. Existing fixture IDs are
     // stable across previews, so replaying even a new batch cannot duplicate rows.
@@ -506,8 +576,9 @@ async fn auto_import(
     p: &str,
     client: Option<&str>,
     batch: &str,
+    variant: &str,
 ) -> Result<Value> {
-    let preview = preview_import(db, actor, p, client, batch).await?;
+    let preview = preview_import(db, actor, p, client, batch, variant).await?;
     if preview.get("error").is_some() {
         return Ok(preview);
     }

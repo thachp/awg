@@ -2,6 +2,7 @@
 //! No patient registration or health-data submission is enabled.
 use serde_json::{json, Value};
 
+mod report;
 #[cfg(target_arch = "wasm32")]
 mod storage;
 mod tracking;

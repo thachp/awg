@@ -12,7 +12,7 @@ AWG runs as a Rust WebAssembly Worker with a React/TypeScript frontend. **Fictio
 - Public MCP demo: POST /mcp/demo (no authentication)
 - Authenticated MCP pilot: POST /mcp (OAuth with PKCE; development only)
 - OAuth protected resource metadata: /.well-known/oauth-protected-resource/mcp
-- Private sample tools: get_my_test_records, log_sample_event, log_test_symptom, log_test_vital, log_test_condition, log_test_medication, log_test_daily_event, preview_test_import, commit_test_import, import_test_journal. Create a workspace from the dashboard, call a tool to request access, then approve the identified assistant on the dashboard. Revocation blocks future tool calls.
+- Private sample tools: get_my_test_records, log_sample_event, log_test_symptom, log_test_vital, log_test_condition, log_test_medication, log_test_daily_event, preview_test_import, commit_test_import, import_test_journal, get_test_report. Create a workspace from the dashboard, call a tool to request access, then approve the identified assistant on the dashboard. Revocation blocks future tool calls.
 - Backend D1 database: a separate synthetic-only database with migrations in migrations/. Resources and audit entries are immutable.
 
 Clerk verifies account identity; Rust checks the token signature, issuer, expiry, token type, audience, and account or OAuth client identity as applicable. Each private operation is scoped to the authenticated account and explicit per-client grant. The ChatGPT OAuth client and signed-in grant flow have been verified using fictional data. Other clients require testing.
@@ -22,3 +22,5 @@ Run cargo test and python3 tests/schema_test.py. Build the frontend with cd web 
 Configure VITE_CLERK_PUBLISHABLE_KEY in the ignored web/.env.local. Never publish secret keys or health records. Do not bind Wilhelmina resources to AWG. The development issuer uses publicly available JWKS; no Clerk secret is embedded in the Worker.
 
 The historical import uses a built-in fictional journal. Preview excludes rows with missing timestamps or unknown kinds, detects existing fixture IDs, and requires explicit owner approval on the dashboard before commit, unless validated auto-import is enabled. It defaults on for the fictional preview only, explicit opt-out is preserved and enforced at commit time, and settings changes are audited. Repeated commits or reimports cannot duplicate fixture records. This is not yet a general text/CSV ingestion service.
+
+The fictional tracker dashboard supports account-specific visible tracker preferences, numeric trends based on stored observations, and a private printable care report with the included event timeline and data-limit caveats. The messy import fixture normalizes recognized units, flags invalid timestamps and conflicting readings, skips duplicate source rows, and is separate from the basic fixture. General real-data imports and external report sharing remain disabled.
