@@ -133,7 +133,28 @@ async fn workspace(db: &D1Database, actor: &str) -> Result<Value> {
     };
     let r = read(db, actor, &p, None).await?;
     audit(db, actor, &p, "web", "audit.read", "success").await?;
-    let audit=q(db,"SELECT at,source,operation,outcome FROM (SELECT patient_id,at,source,operation,outcome FROM audit_events UNION ALL SELECT patient_id,at,source,'record.'||operation,outcome FROM record_control_events UNION ALL SELECT patient_id,at,'web','caregiver.'||operation,outcome FROM caregiver_events UNION ALL SELECT patient_id,at,source,'import.'||operation,outcome FROM import_events UNION ALL SELECT patient_id,at,'web','import.auto_setting','success' FROM import_setting_events UNION ALL SELECT patient_id,at,'web','tracker.preference','success' FROM tracker_preference_events UNION ALL SELECT patient_id,at,'web','assistant.'||operation,outcome FROM agent_access_events) WHERE patient_id=?2 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL) ORDER BY at DESC LIMIT 30",&[actor,&p])?.all().await?.results::<Value>()?;
+    // D1 limits compound SELECT terms. Batch scoped queries and merge the
+    // small, bounded audit slices instead of one large UNION.
+    let gate="WHERE patient_id=?2 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL) ORDER BY at DESC LIMIT 30";
+    let streams=[
+      "SELECT at,source,operation,outcome FROM audit_events",
+      "SELECT at,source,'record.'||operation AS operation,outcome FROM record_control_events",
+      "SELECT at,'web' AS source,'caregiver.'||operation AS operation,outcome FROM caregiver_events",
+      "SELECT at,source,'import.'||operation AS operation,outcome FROM import_events",
+      "SELECT at,'web' AS source,'import.auto_setting' AS operation,'success' AS outcome FROM import_setting_events",
+      "SELECT at,'web' AS source,'tracker.preference' AS operation,'success' AS outcome FROM tracker_preference_events",
+      "SELECT at,'web' AS source,'assistant.'||operation AS operation,outcome FROM agent_access_events"
+    ];
+    let statements = streams
+        .into_iter()
+        .map(|s| q(db, &format!("{s} {gate}"), &[actor, &p]))
+        .collect::<Result<Vec<_>>>()?;
+    let mut audit = vec![];
+    for result in db.batch(statements).await? {
+        audit.extend(result.results::<Value>()?);
+    }
+    audit.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
+    audit.truncate(30);
     let clients=q(db,"SELECT client_id,can_read,can_record,approved_at,revoked_at FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL)",&[actor,&p])?.all().await?.results::<Value>()?;
     let mut imports=q(db,"SELECT batch_id,status,requester_client_id,inserted_count,created_at,approval_mode,variant FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL) ORDER BY created_at DESC LIMIT 20",&[actor,&p])?.all().await?.results::<Value>()?;
     let known = r["records"].as_array().cloned().unwrap_or_default();
