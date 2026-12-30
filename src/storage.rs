@@ -6,7 +6,7 @@ use worker::{
     wasm_bindgen::JsValue,
     Method, Request, Result,
 };
-fn q(db: &D1Database, sql: &str, args: &[&str]) -> Result<D1PreparedStatement> {
+pub(crate) fn q(db: &D1Database, sql: &str, args: &[&str]) -> Result<D1PreparedStatement> {
     db.prepare(sql).bind(
         &args
             .iter()
@@ -32,7 +32,7 @@ async fn audit(
 fn denied(msg: &str) -> (u16, Value) {
     (403, json!({"error":msg}))
 }
-fn valid_key(s: &str) -> bool {
+pub(crate) fn valid_key(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| {
             if [8, 13, 18, 23].contains(&i) {
@@ -50,13 +50,18 @@ async fn create(db: &D1Database, actor: &str) -> Result<()> {
  ]).await?;
     Ok(())
 }
-async fn read(db: &D1Database, actor: &str, p: &str, client: Option<&str>) -> Result<Value> {
+pub(crate) async fn read(
+    db: &D1Database,
+    actor: &str,
+    p: &str,
+    client: Option<&str>,
+) -> Result<Value> {
     let c = client.unwrap_or("");
     let gate="EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL) AND (?3='' OR EXISTS(SELECT 1 FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND client_id=?3 AND can_read=1 AND approved_at IS NOT NULL AND revoked_at IS NULL))";
     let source = if client.is_some() { "mcp" } else { "web" };
     let results=db.batch(vec![
  q(db,&format!("INSERT INTO audit_events(actor_subject,patient_id,source,operation,outcome) SELECT ?1,?2,?4,'resource.read','success' WHERE {gate}"),&[actor,p,c,source])?,
- q(db,&format!("SELECT resource_json FROM resource_versions WHERE patient_id=?2 AND {gate} ORDER BY julianday(effective_at) DESC, recorded_at DESC LIMIT 100"),&[actor,p,c])?,
+ q(db,&format!("SELECT r.resource_json,r.version FROM resource_versions r WHERE patient_id=?2 AND {gate} AND r.version=(SELECT max(v.version) FROM resource_versions v WHERE v.patient_id=r.patient_id AND v.resource_id=r.resource_id) AND r.operation!='void' ORDER BY julianday(r.effective_at) DESC, r.recorded_at DESC LIMIT 100"),&[actor,p,c])?,
  q(db,&format!("SELECT 1 AS permitted WHERE {gate}"),&[actor,p,c])?
  ]).await?;
     if results[2].results::<Value>()?.is_empty() {
@@ -65,7 +70,11 @@ async fn read(db: &D1Database, actor: &str, p: &str, client: Option<&str>) -> Re
     let records = results[1]
         .results::<Value>()?
         .into_iter()
-        .filter_map(|r| serde_json::from_str::<Value>(r["resource_json"].as_str()?).ok())
+        .filter_map(|r| {
+            let mut v = serde_json::from_str::<Value>(r["resource_json"].as_str()?).ok()?;
+            v["meta"]["versionId"] = json!(r["version"].as_u64()?.to_string());
+            Some(v)
+        })
         .collect::<Vec<_>>();
     Ok(json!({"synthetic":true,"records":records}))
 }
@@ -118,12 +127,13 @@ async fn log(
     Ok(json!({"synthetic":true,"record":stored}))
 }
 async fn workspace(db: &D1Database, actor: &str) -> Result<Value> {
+    let shared = crate::controls::shared_workspaces(db, actor).await?;
     let Some(p) = patient(db, actor).await? else {
-        return Ok(json!({"profile":false,"synthetic":true}));
+        return Ok(json!({"profile":false,"synthetic":true,"accountRef":actor,"shared":shared}));
     };
     let r = read(db, actor, &p, None).await?;
     audit(db, actor, &p, "web", "audit.read", "success").await?;
-    let audit=q(db,"SELECT at,source,operation,outcome FROM audit_events WHERE patient_id=?2 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL) ORDER BY id DESC LIMIT 30",&[actor,&p])?.all().await?.results::<Value>()?;
+    let audit=q(db,"SELECT at,source,operation,outcome FROM (SELECT patient_id,at,source,operation,outcome FROM audit_events UNION ALL SELECT patient_id,at,source,'record.'||operation,outcome FROM record_control_events UNION ALL SELECT patient_id,at,'web','caregiver.'||operation,outcome FROM caregiver_events UNION ALL SELECT patient_id,at,source,'import.'||operation,outcome FROM import_events UNION ALL SELECT patient_id,at,'web','import.auto_setting','success' FROM import_setting_events UNION ALL SELECT patient_id,at,'web','tracker.preference','success' FROM tracker_preference_events UNION ALL SELECT patient_id,at,'web','assistant.'||operation,outcome FROM agent_access_events) WHERE patient_id=?2 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL) ORDER BY at DESC LIMIT 30",&[actor,&p])?.all().await?.results::<Value>()?;
     let clients=q(db,"SELECT client_id,can_read,can_record,approved_at,revoked_at FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL)",&[actor,&p])?.all().await?.results::<Value>()?;
     let mut imports=q(db,"SELECT batch_id,status,requester_client_id,inserted_count,created_at,approval_mode,variant FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL) ORDER BY created_at DESC LIMIT 20",&[actor,&p])?.all().await?.results::<Value>()?;
     let known = r["records"].as_array().cloned().unwrap_or_default();
@@ -140,9 +150,12 @@ async fn workspace(db: &D1Database, actor: &str) -> Result<Value> {
     }
     let preferences=q(db,"SELECT tracker,visible FROM tracker_preferences WHERE patient_id=?2 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL)",&[actor,&p])?.all().await?.results::<Value>()?;
     let report = report::summarize(&known);
+    let caregivers = crate::controls::caregivers(db, actor, &p).await?;
+    let voided=q(db,"SELECT r.resource_id,r.version,r.resource_type,r.effective_at FROM resource_versions r WHERE r.patient_id=?2 AND r.operation='void' AND r.version=(SELECT max(v.version) FROM resource_versions v WHERE v.patient_id=r.patient_id AND v.resource_id=r.resource_id) AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_read=1 AND revoked_at IS NULL) ORDER BY r.recorded_at DESC LIMIT 100",&[actor,&p])?.all().await?.results::<Value>()?;
+
     let auto_import=q(db,"SELECT auto_import FROM patient_import_settings WHERE patient_id=?2 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_read=1 AND revoked_at IS NULL)",&[actor,&p])?.first::<i64>(Some("auto_import")).await?.unwrap_or(1)==1;
     Ok(
-        json!({"profile":true,"synthetic":true,"records":r["records"],"audit":audit,"clients":clients,"imports":imports,"autoImport":auto_import,"report":report,"trackerPreferences":preferences}),
+        json!({"profile":true,"synthetic":true,"records":r["records"],"audit":audit,"clients":clients,"imports":imports,"autoImport":auto_import,"report":report,"trackerPreferences":preferences,"accountRef":actor,"shared":shared,"caregivers":caregivers,"voided":voided}),
     )
 }
 pub async fn web(req: &mut Request, db: &D1Database, actor: &str) -> Result<(u16, Value)> {
@@ -179,10 +192,57 @@ pub async fn web(req: &mut Request, db: &D1Database, actor: &str) -> Result<(u16
         create(db, actor).await?;
         return Ok((200, workspace(db, actor).await?));
     }
+    if action == "accept_caregiver_invite" && v.as_object().is_some_and(|o| o.len() == 2) {
+        let result =
+            crate::controls::accept_invite(db, actor, v["code"].as_str().unwrap_or("")).await?;
+        if result.get("error").is_some() {
+            return Ok((400, result));
+        }
+        return Ok((200, workspace(db, actor).await?));
+    }
+    if action == "read_shared" && v.as_object().is_some_and(|o| o.len() == 2) {
+        let p = v["patientId"].as_str().unwrap_or("");
+        let records = crate::controls::read_shared(db, actor, p).await?;
+        return Ok((
+            if records.get("error").is_some() {
+                403
+            } else {
+                200
+            },
+            records,
+        ));
+    }
     let Some(p) = patient(db, actor).await? else {
         return Ok(denied("Create a test workspace first"));
     };
     match action {
+        "correct_record" | "void_record" => {
+            let result =
+                crate::controls::revise(db, actor, &p, None, &v, action == "void_record").await?;
+            if result.get("error").is_some() {
+                return Ok((409, result));
+            }
+        }
+        "export_records" if v.as_object().is_some_and(|o| o.len() == 1) => {
+            return Ok((200, crate::controls::export(db, actor, &p, None).await?))
+        }
+        "record_history" if v.as_object().is_some_and(|o| o.len() == 2) => {
+            return Ok((
+                200,
+                crate::controls::history(db, actor, &p, None, v["recordId"].as_str().unwrap_or(""))
+                    .await?,
+            ))
+        }
+        "create_caregiver_invite" if v.as_object().is_some_and(|o| o.len() == 2) => {
+            let r = crate::controls::invite(db, actor, &p, v["recipient"].as_str().unwrap_or(""))
+                .await?;
+            return Ok((if r.get("error").is_some() { 400 } else { 200 }, r));
+        }
+        "revoke_caregiver" if v.as_object().is_some_and(|o| o.len() == 2) => {
+            crate::controls::revoke_caregiver(db, actor, &p, v["recipient"].as_str().unwrap_or(""))
+                .await?;
+        }
+
         "log_sample" if v.as_object().is_some_and(|o| o.len() == 3) => {
             let r = log(
                 db,
@@ -363,6 +423,7 @@ pub async fn mcp(db: &D1Database, identity: &Value, input: &Value) -> Result<Opt
             tools.push(json!({"name":name,"description":format!("{desc} Never submit real health information."),"inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":kinds},"idempotencyKey":{"type":"string","description":"A new random UUID; reuse on retry."}},"required":["kind","idempotencyKey"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}}));
         }
         tools.push(json!({"name":"get_test_report","description":"Generate a private fictional care report with descriptive trends, recorded conditions, medication counts and full included timeline. Not medical advice.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false}}));
+        tools.extend(crate::controls::tools());
         tools.extend(import_tools());
         return Ok(Some(
             json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools}}),
@@ -384,6 +445,32 @@ pub async fn mcp(db: &D1Database, identity: &Value, input: &Value) -> Result<Opt
     db.batch(vec![q(db,"INSERT INTO agent_grants(patient_id,actor_subject,client_id) VALUES (?2,?1,?3) ON CONFLICT DO NOTHING",&[actor,&p,client])?,q(db,"INSERT INTO agent_access_events(actor_subject,patient_id,client_id,operation,outcome) SELECT ?1,?2,?3,'requested','success' WHERE changes()=1",&[actor,&p,client])?]).await?;
     let args = &input["params"]["arguments"];
     let v = match input["params"]["name"].as_str() {
+        Some("export_test_records")
+            if args.is_null() || args.as_object().is_some_and(|o| o.is_empty()) =>
+        {
+            crate::controls::export(db, actor, &p, Some(client)).await?
+        }
+        Some("get_test_record_history") if args.as_object().is_some_and(|o| o.len() == 1) => {
+            crate::controls::history(
+                db,
+                actor,
+                &p,
+                Some(client),
+                args["recordId"].as_str().unwrap_or(""),
+            )
+            .await?
+        }
+        Some("correct_test_record" | "void_test_record") => {
+            crate::controls::revise(
+                db,
+                actor,
+                &p,
+                Some(client),
+                args,
+                input["params"]["name"] == "void_test_record",
+            )
+            .await?
+        }
         Some("get_test_report")
             if args.is_null() || args.as_object().is_some_and(|o| o.is_empty()) =>
         {

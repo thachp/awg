@@ -59,9 +59,9 @@ function AuthControls() {
   return <div className="auth-controls"><Show when="signed-out"><SignInButton mode="redirect"><button className="button">Sign in</button></SignInButton><SignUpButton mode="redirect"><button className="button primary">Sign up</button></SignUpButton></Show><Show when="signed-in"><SessionStatus/><UserButton /></Show></div>;
 }
 
-type TestRecord = {id:string; resourceType:string;effectiveDateTime?:string;recordedDate?:string; code?:{text?:string;coding?:Array<{display?:string;code:string}>}; valueQuantity?:Quantity;valueString?:string;component?:Array<{valueQuantity:Quantity}>;medicationCodeableConcept?:{text:string};status?:string;verificationStatus?:{coding:Array<{code:string}>}};
+type TestRecord = {id:string;meta?:{versionId?:string}; resourceType:string;effectiveDateTime?:string;recordedDate?:string; code?:{text?:string;coding?:Array<{display?:string;code:string}>}; valueQuantity?:Quantity;valueString?:string;component?:Array<{valueQuantity:Quantity}>;medicationCodeableConcept?:{text:string};status?:string;verificationStatus?:{coding:Array<{code:string}>}};
 type ImportBatch = {batch_id:string;status:string;requester_client_id:string;inserted_count:number;approval_mode?:string;variant?:string;candidates:Array<{row:number;record:TestRecord;duplicate:boolean}>;flagged:Array<{row:number;reason:string}>};
-type Pilot = { profile: boolean; records?: TestRecord[]; audit?: Array<{at:string; source:string; operation:string; outcome:string}>; clients?: Array<{client_id:string;can_read:number;can_record:number;approved_at:string|null;revoked_at:string|null}>;imports?:ImportBatch[];autoImport?:boolean;report?:TestReport;trackerPreferences?:Array<{tracker:string;visible:number}> };
+type Pilot = { profile: boolean; records?: TestRecord[]; audit?: Array<{at:string; source:string; operation:string; outcome:string}>; clients?: Array<{client_id:string;can_read:number;can_record:number;approved_at:string|null;revoked_at:string|null}>;imports?:ImportBatch[];autoImport?:boolean;report?:TestReport;trackerPreferences?:Array<{tracker:string;visible:number}>;accountRef?:string;shared?:Array<{patientId:string}>;caregivers?:{grants:Array<{recipient:string;revoked_at:string|null}>;invites:Array<{recipient:string;status:string;expires_at:string}>};voided?:Array<{resource_id:string;version:number;resource_type:string;effective_at:string}> };
 type Point = {at:string;value:number;unit:string};
 type TestReport = {recordCount:number;range:{first:string|null;last:string|null};metrics:Array<{key:string;label:string;points:Point[];count:number;latest:Point|null}>;bloodPressure:{count:number;latest:{at:string;systolic:number;diastolic:number}|null;points:Array<{at:string;systolic:number;diastolic:number}>};conditions:Array<{name:string;verification:string;recordedAt:string}>;medications:{regimens:number;taken:number;missed:number};timeline:TestRecord[];limitations:string[]};
 const trackerOptions=[['pain','Pain'],['bp','Blood pressure'],['weight','Weight'],['height','Height'],['heart_rate','Heart rate'],['temperature','Temperature'],['oxygen_saturation','Oxygen saturation'],['blood_glucose','Blood glucose'],['symptoms','Other symptoms'],['medications','Medications'],['conditions','Conditions'],['daily','Daily events']];
@@ -70,7 +70,7 @@ function TrendChart({values,label}:{values:number[];label:string}) {
  const points=values.map((value,i)=>[values.length===1?120:10+i/(values.length-1)*220,70-(value-min)/span*60]);
  return <svg className="trendchart" viewBox="0 0 240 80" role="img" aria-label={label+': '+values.join(', ')}><polyline points={points.map(p=>p.join(',')).join(' ')} fill="none" stroke="#36735c" strokeWidth="2.5"/>{points.map(([x,y],i)=><circle key={i} cx={x} cy={y} r="3" fill="#36735c"><title>{values[i]}</title></circle>)}</svg>;
 }
-function PrivateInsights({pilot,busy,request}:{pilot:Pilot;busy:boolean;request:(v:Record<string,string|boolean>)=>Promise<void>}){
+function PrivateInsights({pilot,busy,request}:{pilot:Pilot;busy:boolean;request:(v:Record<string,string|boolean|number>)=>Promise<void>}){
  const [showReport,setShowReport]=useState(false);
  const report=pilot.report;if(!report)return null;
  const visible=(key:string)=>pilot.trackerPreferences?.find(p=>p.tracker===key)?.visible!==0;
@@ -103,23 +103,49 @@ function PrivateWorkspace() {
   const [variant,setVariant]=useState('basic');
   const [busy,setBusy]=useState(false);
   const [err,setErr]=useState('');
-  async function request(action?: Record<string,string|boolean>) {
+  const [recipient,setRecipient]=useState('');
+  const [inviteCode,setInviteCode]=useState('');
+  const [createdInvite,setCreatedInvite]=useState<{inviteCode:string;expiresAt:string}|null>(null);
+  const [sharedRecords,setSharedRecords]=useState<TestRecord[]|null>(null);
+  const [history,setHistory]=useState<{recordId:string;versions:Array<{record:TestRecord;operation:string;recordedAt:string;version:number}>}|null>(null);
+  const [replacement,setReplacement]=useState('pain');
+  async function request(action?: Record<string,string|boolean|number>) {
     setBusy(true);setErr('');
     try {
       const token=await getToken();if(!token)throw Error('Sign in first');
-      const res=await fetch('/api/pilot',{method:action?'POST':'GET',headers:{Authorization:'Bearer '+token,...(action?{'Content-Type':'application/json'}:{})},body:action?JSON.stringify(action):undefined,cache:'no-store'});
+      const res=await fetch('/api/pilot',{method:action?'POST':'GET',headers:{Authorization:'Bearer '+token,...(action?{'Content-Type':'application/json'}:{})},body:action?JSON.stringify(action.action==='export_records'?{action:action.action}:action):undefined,cache:'no-store'});
       const body=await res.json();
       if(!res.ok)throw Error(typeof body.error==='string'?body.error:'Workspace unavailable');
-      setPilot(body);
+      if(action?.action==='create_caregiver_invite'){setCreatedInvite(body);return}
+      if(action?.action==='read_shared'){setSharedRecords(body.records??[]);return}
+      if(action?.action==='record_history'){setHistory(body);return}
+      if(action?.action==='export_records'){
+        if(!body.synthetic||!body.bundle)throw Error(body.error??'Export unavailable');
+        const format=String(action.exportFormat??'fhir'); // export format selected locally, never transmitted
+        const raw=format==='csv'?body.csv:JSON.stringify(format==='history'?body.history:body.bundle,null,2);
+        const url=URL.createObjectURL(new Blob([raw],{type:format==='csv'?'text/csv':'application/json'}));
+        const a=document.createElement('a');a.href=url;a.download='awg-fictional-'+format+(format==='csv'?'.csv':'.json');a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);return;
+      }
+      setPilot(body);setSharedRecords(null);
     }catch(e){setErr(e instanceof Error?e.message:'Workspace unavailable')}finally{setBusy(false)}
   }
   useEffect(()=>{if(isSignedIn)void request();},[isSignedIn,getToken]);
   if(!isSignedIn)return null;
   return <section id="private-workspace" className="connect-panel"><p className="eyebrow">PRIVATE TEST WORKSPACE</p><h2>Your own fictional records</h2><p>Try the account-specific workspace with fixed fictional samples. Do not enter real health information.</p>
    {err&&<p role="alert" className="error">{err}</p>}
+   {pilot&&<details><summary>Shared fictional workspaces</summary><p className="preview-note">Your test account reference: <code>{pilot.accountRef}</code>. Give this reference only to a test workspace owner who wants to invite you.</p><label>Invitation code <input value={inviteCode} onChange={e=>setInviteCode(e.target.value)} autoComplete="off" placeholder="Paste test invitation code"/></label><button className="button" disabled={busy||!inviteCode} onClick={()=>void request({action:'accept_caregiver_invite',code:inviteCode})}>Accept read-only test invite</button>{pilot.shared?.map((s,i)=><button className="button" key={s.patientId} disabled={busy} onClick={()=>void request({action:'read_shared',patientId:s.patientId})}>Open shared workspace {i+1}</button>)}{sharedRecords&&<div className="card"><button className="button" onClick={()=>setSharedRecords(null)}>Close shared view</button><h3>Shared fictional records · read only</h3>{sharedRecords.map(r=><Row key={r.id} {...describeRecord(r)}/>)}</div>}</details>}
+
    {!pilot?<button className="button" disabled={busy} onClick={()=>void request()}>Load workspace</button>:!pilot.profile?<button className="button primary" disabled={busy} onClick={()=>void request({action:'create_profile'})}>Create test workspace</button>:<>
     <PrivateInsights pilot={pilot} busy={busy} request={request}/><div className="actions"><label htmlFor="sample-type">Sample to add</label><select id="sample-type" value={kind} onChange={e=>setKind(e.target.value)}>{sampleOptions.map(([value,label])=><option value={value} key={value}>{label}</option>)}</select><button className="button primary" disabled={busy} onClick={()=>void request({action:'log_sample',kind,idempotencyKey:crypto.randomUUID()})}>Add fictional entry</button><button className="button" disabled={busy} onClick={()=>void request()}>Refresh workspace</button></div>
-    <h3>Test records ({pilot.records?.length??0})</h3>{pilot.records?.length?pilot.records.map(r=><Row key={r.id} {...describeRecord(r)}/>):<p>No sample records yet.</p>}
+    <div className="toolbar"><h3>Test records ({pilot.records?.length??0})</h3><button className="button" disabled={busy} onClick={()=>void request({action:'export_records',exportFormat:'fhir'})}>Export FHIR</button><button className="button" disabled={busy} onClick={()=>void request({action:'export_records',exportFormat:'csv'})}>Export CSV + versions</button><button className="button" disabled={busy} onClick={()=>void request({action:'export_records',exportFormat:'history'})}>Export history</button></div>
+    {pilot.records?.length?pilot.records.map(r=><details className="record-detail" key={r.id}><summary><Row {...describeRecord(r)}/></summary><div className="actions"><small>Version {r.meta?.versionId??'1'}</small><button className="button" disabled={busy} onClick={()=>void request({action:'record_history',recordId:r.id})}>View history</button><select aria-label="Fictional replacement" value={replacement} onChange={e=>setReplacement(e.target.value)}>{sampleOptions.map(([v,label])=><option key={v} value={v}>{label}</option>)}</select><button className="button" disabled={busy} onClick={()=>void request({action:'correct_record',recordId:r.id,expectedVersion:Number(r.meta?.versionId??1),kind:replacement,idempotencyKey:crypto.randomUUID()})}>Correct with sample</button><button className="button" disabled={busy} onClick={()=>{if(window.confirm('Void this fictional entry? Its history will remain available.'))void request({action:'void_record',recordId:r.id,expectedVersion:Number(r.meta?.versionId??1),idempotencyKey:crypto.randomUUID()})}}>Void fictional entry</button></div></details>):<p>No sample records yet.</p>}
+    {pilot.voided?.length?<details><summary>Voided entries ({pilot.voided.length})</summary>{pilot.voided.map(v=><Row key={v.resource_id} title={v.resource_type+' · voided'} detail={v.effective_at} status={'Version '+v.version}/>)}{pilot.voided.map(v=><button className="button" key={v.resource_id} disabled={busy} onClick={()=>void request({action:'record_history',recordId:v.resource_id})}>History of {v.resource_id.slice(0,8)}</button>)}</details>:null}
+    {history&&<article className="card"><div className="toolbar"><h3>Immutable record history</h3><button className="button" onClick={()=>setHistory(null)}>Close</button></div>{history.versions.map(v=><div key={v.version}><p>Version {v.version} · {v.operation} · {v.recordedAt}</p><Row {...describeRecord(v.record)}/></div>)}</article>}
+    <h3>Caregiver test access</h3><p>Invite a specific development account to view this fictional workspace. Invitations expire in 24 hours, are bound to the recipient's account reference, and never grant recording or assistant access.</p>
+    <label>Recipient's test account reference <input autoComplete="off" value={recipient} onChange={e=>setRecipient(e.target.value)} placeholder="user_…"/></label><button className="button" disabled={busy||!recipient} onClick={()=>void request({action:'create_caregiver_invite',recipient})}>Generate read-only invitation</button>
+    {createdInvite&&<div className="notice"><strong>Private invitation code</strong><p style={{overflowWrap:'anywhere'}}>{createdInvite.inviteCode}</p><p>Expires {createdInvite.expiresAt}. Share privately only with that account.</p><button className="button" onClick={()=>void navigator.clipboard.writeText(createdInvite.inviteCode)}>Copy code</button><button className="button" onClick={()=>{setCreatedInvite(null);void request()}}>Hide code</button></div>}
+    {pilot.caregivers?.grants.map(g=><div className="row" key={g.recipient}><div><strong>{g.revoked_at?'Revoked':'Read-only caregiver'}</strong><small>{g.recipient}</small></div>{!g.revoked_at&&<button className="button" disabled={busy} onClick={()=>void request({action:'revoke_caregiver',recipient:g.recipient})}>Revoke</button>}</div>)}
+    {pilot.caregivers?.invites.filter(i=>i.status==='pending').map((i,n)=><div className="row" key={n}><div><strong>Pending read-only invitation</strong><small>{i.recipient} · expires {i.expires_at}</small></div><button className="button" disabled={busy} onClick={()=>void request({action:'revoke_caregiver',recipient:i.recipient})}>Cancel invite</button></div>)}
     <h3>Historical import</h3><p>Try a built-in fictional journal. The preview flags incomplete rows and existing entries. Actual notes and uploads remain disabled.</p>
     <label className="row"><div><strong>Auto-import validated fictional records</strong><small>On by default for this fictional preview. Approved assistants can save valid sample rows without separate batch approval. Incomplete rows are excluded and existing records are skipped. Turn off anytime.</small></div><input type="checkbox" checked={pilot.autoImport??false} disabled={busy} onChange={e=>void request({action:'set_auto_import',enabled:e.target.checked})}/></label>
     <div className="actions"><label htmlFor="fixture">Example journal</label><select id="fixture" value={variant} onChange={e=>setVariant(e.target.value)}><option value="basic">Basic fictional history</option><option value="messy">Messy history (units, duplicates, conflicts)</option></select><button className="button" disabled={busy} onClick={()=>void request({action:'preview_import',batchId:crypto.randomUUID(),variant})}>Preview fictional journal</button><button className="button primary" disabled={busy||!pilot.autoImport} onClick={()=>void request({action:'auto_import',batchId:crypto.randomUUID(),variant})}>Auto-import fictional journal</button></div>

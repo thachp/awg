@@ -12,6 +12,7 @@ class SchemaTest(unittest.TestCase):
         self.db.executescript((Path(__file__).parents[1]/"migrations"/"0003_synthetic_import.sql").read_text())
         self.db.executescript((Path(__file__).parents[1]/"migrations"/"0004_auto_import.sql").read_text())
         self.db.executescript((Path(__file__).parents[1]/"migrations"/"0005_tracker_and_import_variant.sql").read_text())
+        self.db.executescript((Path(__file__).parents[1]/"migrations"/"0006_data_control.sql").read_text())
         self.db.execute("INSERT INTO patients(id,owner_subject) VALUES ('p1','user_test_a'),('p2','user_test_b')")
         self.db.execute("INSERT INTO patient_grants VALUES ('p1','user_test_a','owner',1,1,NULL),('p2','user_test_b','owner',1,1,NULL)")
     def grant_read(self,subject,patient):
@@ -105,6 +106,47 @@ class SchemaTest(unittest.TestCase):
         self.assertIsNotNone(self.db.execute("SELECT 1 WHERE "+gate,params).fetchone())
         self.db.execute("UPDATE agent_grants SET revoked_at='now' WHERE client_id='client_a'")
         self.assertIsNone(self.db.execute("SELECT 1 WHERE "+gate,params).fetchone())
+    def test_record_versions_void_and_stale_write(self):
+        import re
+        src=(Path(__file__).parents[1]/'src'/'controls.rs').read_text()
+        write=re.search(r'const WRITE:\s*&str\s*=\s*"([^"]+)";',src).group(1)
+        gate=write+" AND EXISTS(SELECT 1 FROM resource_versions r WHERE r.patient_id=?2 AND r.resource_id=?4 AND r.version=CAST(?5 AS INTEGER) AND r.operation!='void' AND r.version=(SELECT max(v.version) FROM resource_versions v WHERE v.patient_id=r.patient_id AND v.resource_id=r.resource_id))"
+        raw=lambda n:json.dumps({'resourceType':'Observation','id':'r1','subject':{'reference':'Patient/p1'},'valueQuantity':{'value':n}})
+        self.db.execute("INSERT INTO resource_versions(patient_id,resource_id,version,resource_type,effective_at,actor_subject,operation,resource_json) VALUES ('p1','r1',1,'Observation','2026-12-30','user_test_a','create',?)",(raw(5),))
+        insert=next(x for x in re.findall(r'format!\("([^"]*\{gate\}[^"]*)"\)',src) if 'INSERT INTO resource_versions' in x).replace('{gate}',gate)
+        def revise(actor,prev,next,op,key,val):
+            self.db.execute(insert,(actor,'p1','','r1',str(prev),str(next),'Observation','2026-12-30',op,key,raw(val)))
+        revise('user_test_b',1,2,'correct','wrong',1)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM resource_versions').fetchone()[0],1)
+        revise('user_test_a',1,2,'correct','valid',3)
+        revise('user_test_a',1,2,'correct','stale',4)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM resource_versions').fetchone()[0],2)
+        revise('user_test_a',2,3,'void','void',3)
+        revise('user_test_a',3,4,'correct','aftervoid',7)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM resource_versions').fetchone()[0],3)
+        active=self.db.execute("SELECT r.resource_id FROM resource_versions r WHERE patient_id='p1' AND version=(SELECT max(v.version) FROM resource_versions v WHERE v.patient_id=r.patient_id AND v.resource_id=r.resource_id) AND operation!='void'").fetchall()
+        self.assertEqual(active,[])
+        self.assertEqual(self.db.execute("SELECT json_extract(resource_json,'$.valueQuantity.value') FROM resource_versions ORDER BY version").fetchall(),[(5,),(3,),(3,)])
+    def test_caregiver_recipient_read_only_and_revocation(self):
+        import re
+        src=(Path(__file__).parents[1]/'src'/'controls.rs').read_text()
+        gate=re.search(r'let gate\s*=\s*"(i.token_hash[^"]+)";',src).group(1)
+        queries=[x.replace('{gate}',gate) for x in re.findall(r'format!\("([^"]*\{gate\}[^"]*)"\)',src) if 'caregiver_invites i' in x or 'caregiver_invites AS i' in x]
+        self.assertEqual(len(queries),3)
+        self.db.execute("INSERT INTO caregiver_invites(patient_id,owner_subject,recipient_subject,token_hash,status)VALUES('p1','user_test_a','user_test_c','hash','pending')")
+        def accept(actor,token):
+            for sql in queries:self.db.execute(sql,(actor,token))
+        accept('user_test_b','hash')
+        self.assertEqual(self.db.execute("SELECT count(*) FROM patient_grants WHERE role='caregiver'").fetchone()[0],0)
+        accept('user_test_c','bad')
+        self.assertEqual(self.db.execute("SELECT count(*) FROM patient_grants WHERE role='caregiver'").fetchone()[0],0)
+        accept('user_test_c','hash')
+        self.assertEqual(self.db.execute("SELECT role,can_read,can_record FROM patient_grants WHERE actor_subject='user_test_c'").fetchone(),('caregiver',1,0))
+        self.assertEqual(self.db.execute("SELECT status FROM caregiver_invites WHERE token_hash='hash'").fetchone()[0],'accepted')
+        self.assertIsNotNone(self.grant_read('user_test_c','p1'))
+        self.db.execute("UPDATE patient_grants SET revoked_at='now',can_read=0,can_record=0 WHERE actor_subject='user_test_c'")
+        accept('user_test_c','hash')
+        self.assertIsNone(self.grant_read('user_test_c','p1'))
     def test_audit_append_only(self):
         self.db.execute("INSERT INTO audit_events(actor_subject,patient_id,source,operation,outcome) VALUES ('user_test_a','p1','web','resource.read','success')")
         with self.assertRaises(sqlite3.IntegrityError): self.db.execute("UPDATE audit_events SET outcome='denied'")
