@@ -84,7 +84,7 @@ function App() {
   const latestBp = bp.at(-1)?.component?.map(c => c.valueQuantity.value).join('/');
   const filtered = obs.slice().reverse().filter(r => view === 'all' || (view === 'pain' && r.valueQuantity) || (view === 'bp' && r.component));
   return <>
-    <header><div className="brand"><div className="logo" aria-hidden="true">a<span>.</span></div><div><strong>AWG</strong><small>A Wellness Guide</small></div></div><nav aria-label="Primary navigation"><a href="#overview">Overview</a><a href="#conditions">Conditions</a><a href="#timeline">Timeline</a></nav><AuthControls/></header>
+    <header><a className="brand" href="/"><div className="logo" aria-hidden="true">a<span>.</span></div><div><strong>AWG</strong><small>A Wellness Guide</small></div></a><nav aria-label="Primary navigation"><a href="#overview">Overview</a><a href="#conditions">Conditions</a><a href="#timeline">Timeline</a></nav><AuthControls/></header>
     <main>
       <p className="notice"><strong>Private health journal · Preview</strong> Fictional example data. Development account sign-in is available when configured; health recording, imports and sharing are disabled. MCP only exposes this fixed fictional dataset. Do not enter real health information.</p>
       <section id="overview"><p className="eyebrow">YOUR HEALTH, IN CONTEXT</p><h1>Your day, one record at a time.</h1><p className="sub">A quiet, personal space to understand your symptoms, measurements and care over time.</p>
@@ -104,7 +104,7 @@ function App() {
         const value = r.valueQuantity ? r.valueQuantity.value + '/10' : r.component?.map(c => c.valueQuantity.value).join('/') + ' mmHg';
         return <Row key={r.id} title={label} detail={date} status={value}/>;
       })}</div></section>
-      <footer>AWG · A Wellness Guide <span>© 2026 · Synthetic preview</span><a href="https://github.com/thachp/awg">Source</a></footer>
+      <footer>AWG · A Wellness Guide <span>© 2026 · Synthetic preview</span><a href="/terms">Terms of Service</a><a href="/privacy">Privacy Policy</a><a href="https://github.com/thachp/awg">Source</a></footer>
     </main>
   </>;
 }
