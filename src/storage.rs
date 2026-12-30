@@ -125,7 +125,7 @@ async fn workspace(db: &D1Database, actor: &str) -> Result<Value> {
     audit(db, actor, &p, "web", "audit.read", "success").await?;
     let audit=q(db,"SELECT at,source,operation,outcome FROM audit_events WHERE patient_id=?2 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL) ORDER BY id DESC LIMIT 30",&[actor,&p])?.all().await?.results::<Value>()?;
     let clients=q(db,"SELECT client_id,can_read,can_record,approved_at,revoked_at FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL)",&[actor,&p])?.all().await?.results::<Value>()?;
-    let mut imports=q(db,"SELECT batch_id,status,requester_client_id,inserted_count,created_at FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL) ORDER BY created_at DESC LIMIT 20",&[actor,&p])?.all().await?.results::<Value>()?;
+    let mut imports=q(db,"SELECT batch_id,status,requester_client_id,inserted_count,created_at,approval_mode FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL) ORDER BY created_at DESC LIMIT 20",&[actor,&p])?.all().await?.results::<Value>()?;
     let (mut candidates, flagged) = tracking::import_candidates(&p);
     for candidate in &mut candidates {
         let id = candidate["record"]["id"].as_str().unwrap();
@@ -136,8 +136,9 @@ async fn workspace(db: &D1Database, actor: &str) -> Result<Value> {
         batch["candidates"] = json!(candidates);
         batch["flagged"] = json!(flagged);
     }
+    let auto_import=q(db,"SELECT auto_import FROM patient_import_settings WHERE patient_id=?2 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_read=1 AND revoked_at IS NULL)",&[actor,&p])?.first::<i64>(Some("auto_import")).await?.unwrap_or(0)==1;
     Ok(
-        json!({"profile":true,"synthetic":true,"records":r["records"],"audit":audit,"clients":clients,"imports":imports}),
+        json!({"profile":true,"synthetic":true,"records":r["records"],"audit":audit,"clients":clients,"imports":imports,"autoImport":auto_import}),
     )
 }
 pub async fn web(req: &mut Request, db: &D1Database, actor: &str) -> Result<(u16, Value)> {
@@ -192,6 +193,22 @@ pub async fn web(req: &mut Request, db: &D1Database, actor: &str) -> Result<(u16
                 return Ok((400, r));
             }
         }
+        "set_auto_import" if v.as_object().is_some_and(|o| o.len() == 2) => {
+            let Some(enabled) = v["enabled"].as_bool() else {
+                return Ok((400, json!({"error":"Explicit boolean required"})));
+            };
+            let setting = if enabled { "1" } else { "0" };
+            db.batch(vec![
+              q(db,"INSERT INTO patient_import_settings(patient_id,auto_import) SELECT ?2,CAST(?3 AS INTEGER) WHERE EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_record=1 AND revoked_at IS NULL) ON CONFLICT(patient_id) DO UPDATE SET auto_import=excluded.auto_import,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",&[actor,&p,setting])?,
+              q(db,"INSERT INTO import_setting_events(patient_id,actor_subject,auto_import) SELECT ?2,?1,CAST(?3 AS INTEGER) WHERE changes()=1",&[actor,&p,setting])?
+            ]).await?;
+        }
+        "auto_import" if v.as_object().is_some_and(|o| o.len() == 2) => {
+            let r = auto_import(db, actor, &p, None, v["batchId"].as_str().unwrap_or("")).await?;
+            if r.get("error").is_some() {
+                return Ok((400, r));
+            }
+        }
         "preview_import" if v.as_object().is_some_and(|o| o.len() == 2) => {
             let r =
                 preview_import(db, actor, &p, None, v["batchId"].as_str().unwrap_or("")).await?;
@@ -220,7 +237,7 @@ pub async fn web(req: &mut Request, db: &D1Database, actor: &str) -> Result<(u16
             } else {
                 "reject"
             };
-            db.batch(vec![q(db,"UPDATE import_batches SET status=?3,reviewed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE patient_id=?2 AND actor_subject=?1 AND batch_id=?4 AND status='pending' AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_record=1 AND revoked_at IS NULL)",&[actor,&p,status,batch])?,q(db,"INSERT INTO import_events(patient_id,actor_subject,batch_id,source,operation,outcome) SELECT ?2,?1,?3,'web',?4,'success' WHERE changes()=1",&[actor,&p,batch,operation])?]).await?;
+            db.batch(vec![q(db,"UPDATE import_batches SET status=?3,approval_mode='manual',reviewed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE patient_id=?2 AND actor_subject=?1 AND batch_id=?4 AND (status='pending' OR (status='approved' AND approval_mode='auto')) AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_record=1 AND revoked_at IS NULL)",&[actor,&p,status,batch])?,q(db,"INSERT INTO import_events(patient_id,actor_subject,batch_id,source,operation,outcome) SELECT ?2,?1,?3,'web',?4,'success' WHERE changes()=1",&[actor,&p,batch,operation])?]).await?;
         }
         "approve_client" | "revoke_client" if v.as_object().is_some_and(|o| o.len() == 2) => {
             let client = v["clientId"].as_str().unwrap_or("");
@@ -363,6 +380,16 @@ pub async fn mcp(db: &D1Database, identity: &Value, input: &Value) -> Result<Opt
                 .await?
             }
         }
+        Some("import_test_journal") if args.as_object().is_some_and(|o| o.len() == 1) => {
+            auto_import(
+                db,
+                actor,
+                &p,
+                Some(client),
+                args["batchId"].as_str().unwrap_or(""),
+            )
+            .await?
+        }
         Some("preview_test_import") if args.as_object().is_some_and(|o| o.len() == 1) => {
             preview_import(
                 db,
@@ -395,7 +422,7 @@ pub async fn mcp(db: &D1Database, identity: &Value, input: &Value) -> Result<Opt
 }
 
 fn import_tools() -> Vec<Value> {
-    ["preview_test_import","commit_test_import"].into_iter().map(|name|json!({"name":name,"description":if name=="preview_test_import"{"Preview a fixed fictional historical journal. Excludes uncertain rows and identifies existing sample records. No health records are written. Use the dashboard to review and approve."}else{"Commit the reviewed fictional import after the owner explicitly approves it on the dashboard. Repeated imports do not duplicate records."},"inputSchema":{"type":"object","properties":{"batchId":{"type":"string","description":"Random UUID for a new preview; reuse the same UUID to commit."}},"required":["batchId"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}})).collect()
+    ["preview_test_import","commit_test_import","import_test_journal"].into_iter().map(|name|json!({"name":name,"description":if name=="preview_test_import"{"Preview a fixed fictional historical journal. Excludes uncertain rows and identifies existing sample records. No health records are written. Use the dashboard to review and approve."}else if name=="import_test_journal"{"Import the fixed fictional journal in one step only when the owner has enabled auto-import. Otherwise create a preview for review. Exclude incomplete rows; skip duplicates."}else{"Commit the reviewed fictional import after the owner explicitly approves it on the dashboard. Repeated imports do not duplicate records."},"inputSchema":{"type":"object","properties":{"batchId":{"type":"string","description":"Random UUID for a new preview; reuse the same UUID to commit."}},"required":["batchId"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}})).collect()
 }
 const IMPORT_GATE:&str="EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND can_record=1 AND role='owner' AND revoked_at IS NULL) AND (?3='' OR EXISTS(SELECT 1 FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND client_id=?3 AND can_read=1 AND can_record=1 AND approved_at IS NOT NULL AND revoked_at IS NULL))";
 async fn preview_import(
@@ -441,7 +468,7 @@ async fn commit_import(
     }
     let c = client.unwrap_or("");
     let source = if client.is_some() { "mcp" } else { "web" };
-    let gate=format!("{IMPORT_GATE} AND EXISTS(SELECT 1 FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND batch_id=?4 AND requester_client_id=?3 AND status='approved')");
+    let gate=format!("{IMPORT_GATE} AND EXISTS(SELECT 1 FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND batch_id=?4 AND requester_client_id=?3 AND status='approved' AND (approval_mode='manual' OR EXISTS(SELECT 1 FROM patient_import_settings WHERE patient_id=?2 AND auto_import=1)))");
     let (candidates, flagged) = tracking::import_candidates(p);
     let mut statements = vec![];
     // In the same D1 batch as authorization and writes. Existing fixture IDs are
@@ -469,4 +496,37 @@ async fn commit_import(
     Ok(
         json!({"synthetic":true,"batchId":batch,"status":"committed","saved":count,"skipped_existing":candidates.len() as u64-count.min(candidates.len() as u64),"flagged":flagged}),
     )
+}
+
+// An explicit patient-owned opt-in is checked in the database, not in the AI tool.
+// A preview request remains non-writing regardless of this setting.
+async fn auto_import(
+    db: &D1Database,
+    actor: &str,
+    p: &str,
+    client: Option<&str>,
+    batch: &str,
+) -> Result<Value> {
+    let preview = preview_import(db, actor, p, client, batch).await?;
+    if preview.get("error").is_some() {
+        return Ok(preview);
+    }
+    if preview["status"] == "committed" {
+        return commit_import(db, actor, p, client, batch).await;
+    }
+    if preview["status"] == "rejected" {
+        return Ok(json!({"error":"The owner rejected this import."}));
+    }
+    let c = client.unwrap_or("");
+    let source = if client.is_some() { "mcp" } else { "web" };
+    let rows=db.batch(vec![
+ q(db,&format!("UPDATE import_batches SET status='approved',approval_mode='auto',reviewed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE patient_id=?2 AND actor_subject=?1 AND requester_client_id=?3 AND batch_id=?4 AND status='pending' AND {IMPORT_GATE} AND EXISTS(SELECT 1 FROM patient_import_settings WHERE patient_id=?2 AND auto_import=1)"),&[actor,p,c,batch])?,
+ q(db,&format!("INSERT INTO import_events(patient_id,actor_subject,batch_id,source,operation,outcome) SELECT ?2,?1,?4,?5,'approve','success' WHERE changes()=1 AND {IMPORT_GATE}"),&[actor,p,c,batch,source])?,
+ q(db,&format!("SELECT status,approval_mode FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND requester_client_id=?3 AND batch_id=?4 AND {IMPORT_GATE}"),&[actor,p,c,batch])?
+ ]).await?;
+    let status = rows[2].results::<Value>()?;
+    if status.first().is_some_and(|r| r["status"] == "approved") {
+        return commit_import(db, actor, p, client, batch).await;
+    }
+    Ok(preview)
 }
