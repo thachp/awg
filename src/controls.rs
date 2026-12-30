@@ -44,6 +44,18 @@ pub async fn revise(
     v: &Value,
     void: bool,
 ) -> Result<Value> {
+    let allowed = if void {
+        vec!["recordId", "expectedVersion", "idempotencyKey"]
+    } else {
+        vec!["recordId", "expectedVersion", "kind", "idempotencyKey"]
+    };
+    if !v.as_object().is_some_and(|o| {
+        o.keys()
+            .all(|k| allowed.contains(&k.as_str()) || (client.is_none() && k == "action"))
+            && allowed.iter().all(|k| o.contains_key(*k))
+    }) {
+        return Ok(error("Unexpected or missing parameters"));
+    }
     let c = client.unwrap_or("");
     let src = if client.is_some() { "mcp" } else { "web" };
     let rid = v["recordId"].as_str().unwrap_or("");

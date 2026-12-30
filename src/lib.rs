@@ -144,6 +144,31 @@ pub fn demo_rpc(input: &Value) -> Option<Value> {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) async fn bounded_body(
+    req: &mut worker::Request,
+    limit: usize,
+) -> worker::Result<Option<Vec<u8>>> {
+    use futures_util::StreamExt;
+    if req
+        .headers()
+        .get("Content-Length")?
+        .is_some_and(|v| v.parse::<usize>().unwrap_or(usize::MAX) > limit)
+    {
+        return Ok(None);
+    }
+    let mut stream = req.stream()?;
+    let mut data = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if chunk.len() > limit.saturating_sub(data.len()) {
+            return Ok(None);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(Some(data))
+}
+
+#[cfg(target_arch = "wasm32")]
 mod runtime {
     use super::*;
     use worker::*;
@@ -153,6 +178,8 @@ mod runtime {
         headers.set("Cache-Control", "no-store")?;
         headers.set("X-Content-Type-Options", "nosniff")?;
         headers.set("Referrer-Policy", "no-referrer")?;
+        headers.set("Strict-Transport-Security", "max-age=31536000")?;
+        headers.set("X-Frame-Options", "DENY")?;
         headers.set(
             "Permissions-Policy",
             "camera=(), microphone=(), geolocation=()",
@@ -166,6 +193,12 @@ mod runtime {
         Ok(Response::ok(body)?
             .with_status(status)
             .with_headers(headers))
+    }
+
+    fn public_page(body: &str) -> Result<Response> {
+        let mut r = response(body, "text/html; charset=utf-8", 200)?;
+        r.headers_mut().set("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'")?;
+        Ok(r)
     }
 
     // Verify a Clerk web-session token on the server. This endpoint never grants
@@ -343,7 +376,7 @@ mod runtime {
             if req.method() != Method::Get && req.method() != Method::Head {
                 return response("Method not allowed", "text/plain", 405);
             }
-            return response(&json!({"resource":"https://awg.dev/mcp","authorization_servers":[CLERK_ISSUER],"scopes_supported":["openid","offline_access"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
+            return response(&json!({"resource":"https://awg.dev/mcp","authorization_servers":[CLERK_ISSUER],"scopes_supported":["openid"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
         }
         if path == "/api/pilot" {
             if req
@@ -438,11 +471,10 @@ mod runtime {
             {
                 return response("{\"error\":\"Request too large\"}", "application/json", 413);
             }
-            let body = req.text().await?;
-            if body.len() > 65536 {
+            let Some(body) = bounded_body(&mut req, 65536).await? else {
                 return response("{\"error\":\"Request too large\"}", "application/json", 413);
-            }
-            let input=match serde_json::from_str::<Value>(&body) {
+            };
+            let input=match serde_json::from_slice::<Value>(&body) {
                 Ok(v)=>v,
                 Err(_)=>return response("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}","application/json",400),
             };
@@ -471,9 +503,9 @@ mod runtime {
             );
         }
         match path.as_str() {
-            "/" => response(include_str!("../web/pages/home.html"),"text/html; charset=utf-8",200),
-            "/terms" | "/terms-of-service" => response(include_str!("../web/pages/terms.html"),"text/html; charset=utf-8",200),
-            "/privacy" | "/privacy-policy" => response(include_str!("../web/pages/privacy.html"),"text/html; charset=utf-8",200),
+            "/" => public_page(include_str!("../web/pages/home.html")),
+            "/terms" | "/terms-of-service" => public_page(include_str!("../web/pages/terms.html")),
+            "/privacy" | "/privacy-policy" => public_page(include_str!("../web/pages/privacy.html")),
             "/dashboard" => response(include_str!("../web/dist/index.html"),"text/html; charset=utf-8",200),
             "/assets/connect.js" => response(include_str!("../web/pages/connect.js"),"text/javascript; charset=utf-8",200),
             "/assets/style.css" => response(include_str!("../web/dist/assets/style.css"),"text/css; charset=utf-8",200),

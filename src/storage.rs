@@ -201,11 +201,10 @@ pub async fn web(req: &mut Request, db: &D1Database, actor: &str) -> Result<(u16
     {
         return Ok((413, json!({"error":"Request too large"})));
     }
-    let body = req.text().await?;
-    if body.len() > 4096 {
+    let Some(body) = crate::bounded_body(req, 4096).await? else {
         return Ok((413, json!({"error":"Request too large"})));
-    }
-    let Ok(v) = serde_json::from_str::<Value>(&body) else {
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
         return Ok((400, json!({"error":"Invalid JSON"})));
     };
     let action = v["action"].as_str().unwrap_or("");
