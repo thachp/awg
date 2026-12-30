@@ -1,5 +1,6 @@
 import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { ClerkProvider, Show, SignInButton, SignUpButton, UserButton, useAuth } from '@clerk/react';
 import './styles.css';
 
 type View = 'all' | 'pain' | 'bp';
@@ -32,6 +33,32 @@ function Row({ title, detail, status }: { title: string; detail: string; status:
   return <div className="row"><div><strong>{title}</strong><small>{detail}</small></div><span className="status">{status}</span></div>;
 }
 
+const publishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;
+
+function SessionStatus() {
+  const {getToken, isSignedIn} = useAuth();
+  const [status, setStatus] = useState<'checking'|'verified'|'failed'>('checking');
+  useEffect(()=>{
+    if(!isSignedIn)return;
+    let active=true;
+    (async()=>{
+      try {
+        const token=await getToken();
+        if(!token) throw Error('No session');
+        const result=await fetch('/api/session',{headers:{Authorization:'Bearer '+token},cache:'no-store'});
+        if(active)setStatus(result.ok?'verified':'failed');
+      }catch{if(active)setStatus('failed');}
+    })();
+    return ()=>{active=false;};
+  },[getToken,isSignedIn]);
+  return <span className="badge" role="status">{status==='verified'?'Session verified':status==='checking'?'Verifying…':'Session unverified'}</span>;
+}
+
+function AuthControls() {
+  if (!publishableKey) return <span className="badge">Demo</span>;
+  return <div className="auth-controls"><Show when="signed-out"><SignInButton mode="redirect"><button className="button">Sign in</button></SignInButton><SignUpButton mode="redirect"><button className="button primary">Sign up</button></SignUpButton></Show><Show when="signed-in"><SessionStatus/><UserButton /></Show></div>;
+}
+
 function App() {
   const [view, setView] = useState<View>('all');
   const [records, setRecords] = useState<DemoRecord[]>([]);
@@ -57,9 +84,9 @@ function App() {
   const latestBp = bp.at(-1)?.component?.map(c => c.valueQuantity.value).join('/');
   const filtered = obs.slice().reverse().filter(r => view === 'all' || (view === 'pain' && r.valueQuantity) || (view === 'bp' && r.component));
   return <>
-    <header><div className="brand"><div className="logo" aria-hidden="true">a<span>.</span></div><div><strong>AWG</strong><small>A Wellness Guide</small></div></div><nav aria-label="Primary navigation"><a href="#overview">Overview</a><a href="#conditions">Conditions</a><a href="#timeline">Timeline</a></nav><span className="badge">Demo</span></header>
+    <header><div className="brand"><div className="logo" aria-hidden="true">a<span>.</span></div><div><strong>AWG</strong><small>A Wellness Guide</small></div></div><nav aria-label="Primary navigation"><a href="#overview">Overview</a><a href="#conditions">Conditions</a><a href="#timeline">Timeline</a></nav><AuthControls/></header>
     <main>
-      <p className="notice"><strong>Private health journal · Preview</strong> Fictional example data. Registration, recording, imports and sharing are disabled. MCP only exposes this fixed fictional dataset. Do not enter real health information.</p>
+      <p className="notice"><strong>Private health journal · Preview</strong> Fictional example data. Development account sign-in is available when configured; health recording, imports and sharing are disabled. MCP only exposes this fixed fictional dataset. Do not enter real health information.</p>
       <section id="overview"><p className="eyebrow">YOUR HEALTH, IN CONTEXT</p><h1>Your day, one record at a time.</h1><p className="sub">A quiet, personal space to understand your symptoms, measurements and care over time.</p>
         <div className="toolbar"><h2>Health overview</h2><label htmlFor="view">Tracking view</label><select id="view" value={view} onChange={e => setView(e.target.value as View)}><option value="all">All conditions</option><option value="pain">Endometriosis</option><option value="bp">Hypertension</option></select></div>
         {error && <p role="alert" className="error">Unable to load the synthetic dataset. Please refresh.</p>}
@@ -82,4 +109,4 @@ function App() {
   </>;
 }
 const container = document.getElementById('root');
-if (container) createRoot(container).render(<StrictMode><App/></StrictMode>);
+if (container) createRoot(container).render(<StrictMode>{publishableKey ? <ClerkProvider publishableKey={publishableKey} telemetry={{disabled:true}}><App/></ClerkProvider> : <App/>}</StrictMode>);

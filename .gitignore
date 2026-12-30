@@ -8,3 +8,5 @@
 !.env.example
 /web/node_modules/
 /web/dist/
+
+.clerk/

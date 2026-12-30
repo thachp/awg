@@ -150,14 +150,117 @@ mod runtime {
             "Permissions-Policy",
             "camera=(), microphone=(), geolocation=()",
         )?;
-        headers.set("Content-Security-Policy","default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")?;
+        let csp = if content_type.starts_with("text/html") {
+            "default-src 'none'; script-src 'self' https://dashing-jaguar-4868.clerk.accounts.dev https://challenges.cloudflare.com https://*.protect.clerk.com; connect-src 'self' https://dashing-jaguar-4868.clerk.accounts.dev https://*.protect.clerk.com:*; img-src 'self' https://img.clerk.com data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; frame-src https://challenges.cloudflare.com https://*.protect.clerk.com; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        } else {
+            "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+        };
+        headers.set("Content-Security-Policy", csp)?;
         Ok(Response::ok(body)?
             .with_status(status)
             .with_headers(headers))
     }
+
+    // Verify a Clerk web-session token on the server. This endpoint never grants
+    // clinical access; patient grants and audit storage are a later milestone.
+    const CLERK_ISSUER: &str = "https://dashing-jaguar-4868.clerk.accounts.dev";
+    async fn verified_web_session(req: &Request) -> Result<bool> {
+        use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
+        let authorization = match req.headers().get("Authorization")? {
+            Some(v) => v,
+            None => return Ok(false),
+        };
+        let token = match authorization.strip_prefix("Bearer ") {
+            Some(v) if !v.is_empty() && v.len() <= 16384 => v,
+            _ => return Ok(false),
+        };
+        let head = match decode_header(token) {
+            Ok(h) if h.alg == Algorithm::RS256 => h,
+            _ => return Ok(false),
+        };
+        let kid = match head.kid.as_deref() {
+            Some(k) if !k.is_empty() && k.len() < 256 => k,
+            _ => return Ok(false),
+        };
+        let url = Url::parse(&format!("{CLERK_ISSUER}/.well-known/jwks.json"))?;
+        let mut resp = Fetch::Url(url).send().await?;
+        if resp.status_code() != 200 {
+            return Err(Error::RustError("Identity verification unavailable".into()));
+        }
+        let jwks = resp.json::<Value>().await?;
+        let key = jwks["keys"].as_array().and_then(|keys| {
+            keys.iter().find(|k| {
+                k["kid"].as_str() == Some(kid)
+                    && k["kty"] == "RSA"
+                    && (k["alg"].is_null() || k["alg"] == "RS256")
+                    && (k["use"].is_null() || k["use"] == "sig")
+            })
+        });
+        let Some(key) = key else { return Ok(false) };
+        let (Some(n), Some(e)) = (key["n"].as_str(), key["e"].as_str()) else {
+            return Ok(false);
+        };
+        let decoding = match DecodingKey::from_rsa_components(n, e) {
+            Ok(v) => v,
+            Err(_) => return Ok(false),
+        };
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(&[CLERK_ISSUER]);
+        validation.set_required_spec_claims(&["exp", "nbf", "iss", "sub"]);
+        validation.validate_nbf = true;
+        validation.leeway = 5;
+        // Clerk web session tokens do not require an audience claim. Restrict
+        // authorized party and require a signed session ID below; don't accept
+        // OAuth tokens in this route.
+        validation.validate_aud = false;
+        let claims = match decode::<Value>(token, &decoding, &validation) {
+            Ok(v) => v.claims,
+            Err(_) => return Ok(false),
+        };
+        let aud_ok = claims.get("aud").is_none()
+            || claims["aud"] == "https://awg.dev"
+            || claims["aud"]
+                .as_array()
+                .is_some_and(|values| values.iter().any(|v| v == "https://awg.dev"));
+        Ok(aud_ok
+            && claims["azp"] == "https://awg.dev"
+            && claims["sts"] != "pending"
+            && claims["sub"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("user_"))
+            && claims["sid"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("sess_")))
+    }
+
     #[event(fetch)]
     pub async fn main(mut req: Request, _env: Env, _ctx: Context) -> Result<Response> {
         let path = req.path();
+        if path == "/api/session" {
+            if req.method() != Method::Get {
+                return response(r#"{"error":"Method not allowed"}"#, "application/json", 405);
+            }
+            if req
+                .headers()
+                .get("Origin")?
+                .is_some_and(|origin| origin != "https://awg.dev")
+            {
+                return response(r#"{"error":"Origin rejected"}"#, "application/json", 403);
+            }
+            return match verified_web_session(&req).await {
+                Ok(true) => response(
+                    r#"{"authenticated":true,"clinicalAccess":false}"#,
+                    "application/json",
+                    200,
+                ),
+                Ok(false) => response(r#"{"authenticated":false}"#, "application/json", 401),
+                Err(_) => response(
+                    r#"{"error":"Identity verification unavailable"}"#,
+                    "application/json",
+                    503,
+                ),
+            };
+        }
         if path == "/mcp" {
             if req
                 .headers()
