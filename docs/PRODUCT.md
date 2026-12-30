@@ -1,6 +1,6 @@
 # AWG — Product Specification v0.1
 **Product name:** AWG · **Canonical host:** `awg.dev` · **MCP:** `https://awg.dev/mcp`
-**Status:** Ready for implementation planning; no domain mapping or deployment yet.
+**Status:** Synthetic preview deployed at awg.dev; authenticated patient record access and real-data pilot are not enabled.
 
 ## 1. Product vision
 A patient-owned chronic health journal, inspired by Wilhelmina. People record their lived experience through ordinary conversation or a simple website, see patterns across conditions, and privately share useful reports with their care team. The system organizes and summarizes their records; it does not diagnose, prescribe, or make treatment decisions.
@@ -58,7 +58,7 @@ Use LOINC for measurements, SNOMED CT where licensed/appropriate, RxNorm for med
 
 **Diagnosis verification:** patient-suspected, provisional, differential, confirmed, refuted, or unconfirmed, as appropriate. Don't assert verified simply because an AI finds a pattern. Capture who reported it; patient-reported clinician diagnosis is distinguishable from independently documented clinician confirmation. Never automatically promote verification status. Clinical status remains separate from verification.
 
-**Storage proposal:** relational database with FHIR JSON resource versions and indexed patient ID, category, effective time and codes; separate accounts, patients, permissions, agent grants, medications, import batches, reports, audit metadata. Shared domain services for UI and MCP. Atomic resource + provenance writes, optimistic version checks, idempotency keys, stable cursor pagination. Use managed encrypted backups and tested restoration; choose deployment and database after privacy/vendor review, not simply reuse every Wilhelmina service. 
+**Storage proposal:** relational database with FHIR JSON resource versions and indexed patient ID, category, effective time and codes; separate accounts, patients, permissions, agent grants, medications, import batches, reports, audit metadata. Shared domain services for UI and MCP. Frontend: React + TypeScript via Vite; backend: Rust Cloudflare Worker. Clerk development instance is the selected login/OAuth provider, subject to vendor and legal review before using real health data. Clerk handles identity only, not health records, and AWG enforces patient-level permissions in Rust. Atomic resource + provenance writes, optimistic version checks, idempotency keys, stable cursor pagination. Use managed encrypted backups and tested restoration; choose deployment and database after privacy/vendor review, not simply reuse every Wilhelmina service.
 
 ## 5. MCP interface (first-class)
 Human-readable, narrowly scoped tools with typed inputs/results. Require patient authorization on every call, including reads; tools never accept an arbitrary patient ID as authority.

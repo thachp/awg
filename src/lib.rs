@@ -214,9 +214,9 @@ mod runtime {
             );
         }
         match path.as_str() {
-            "/" | "/dashboard" => response(include_str!("index.html"),"text/html; charset=utf-8",200),
-            "/styles.css" => response(include_str!("styles.css"),"text/css; charset=utf-8",200),
-            "/app.js" => response(include_str!("app.js"),"text/javascript; charset=utf-8",200),
+            "/" | "/dashboard" => response(include_str!("../web/dist/index.html"),"text/html; charset=utf-8",200),
+            "/assets/style.css" => response(include_str!("../web/dist/assets/style.css"),"text/css; charset=utf-8",200),
+            "/assets/app.js" => response(include_str!("../web/dist/assets/app.js"),"text/javascript; charset=utf-8",200),
             "/api/demo/records" => response(&sample_bundle().to_string(),"application/fhir+json",200),
             "/health" => response("{\"status\":\"ok\",\"mode\":\"synthetic-preview\",\"real_record_writes\":false,\"mcp_enabled\":true,\"mcp_mode\":\"synthetic-read-only\"}","application/json",200),
             _ => response("Not found","text/plain; charset=utf-8",404),
