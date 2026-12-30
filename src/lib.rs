@@ -2,6 +2,9 @@
 //! No patient registration or health-data submission is enabled.
 use serde_json::{json, Value};
 
+#[cfg(target_arch = "wasm32")]
+mod storage;
+
 const PATIENT: &str = "demo-patient";
 const FHIR: &str = "http://loinc.org";
 
@@ -164,7 +167,11 @@ mod runtime {
     // Verify a Clerk web-session token on the server. This endpoint never grants
     // clinical access; patient grants and audit storage are a later milestone.
     const CLERK_ISSUER: &str = "https://dashing-jaguar-4868.clerk.accounts.dev";
-    async fn verified_web_session(req: &Request) -> Result<&'static str> {
+    async fn verified_session(
+        req: &Request,
+        oauth: bool,
+        identity: &mut Option<Value>,
+    ) -> Result<&'static str> {
         use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
         let authorization = match req.headers().get("Authorization")? {
             Some(v) => v,
@@ -184,6 +191,9 @@ mod runtime {
             }
             _ => return Ok("invalid_token_header"),
         };
+        if oauth != (head.typ.as_deref() == Some("at+jwt")) {
+            return Ok("invalid_token_type");
+        }
         let kid = match head.kid.as_deref() {
             Some(k) if !k.is_empty() && k.len() < 256 => k,
             _ => return Ok("missing_signing_key_id"),
@@ -214,13 +224,21 @@ mod runtime {
         };
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[CLERK_ISSUER]);
-        validation.set_required_spec_claims(&["exp", "nbf", "iss", "sub"]);
+        if oauth {
+            validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
+        } else {
+            validation.set_required_spec_claims(&["exp", "nbf", "iss", "sub"]);
+        }
         validation.validate_nbf = true;
         validation.leeway = 5;
         // Clerk web session tokens do not require an audience claim. Restrict
         // authorized party and require a signed session ID below; don't accept
         // OAuth tokens in this route.
-        validation.validate_aud = false;
+        if oauth {
+            validation.set_audience(&["https://awg.dev/mcp"]);
+        } else {
+            validation.validate_aud = false;
+        }
         let claims = match decode::<Value>(token, &decoding, &validation) {
             Ok(v) => v.claims,
             Err(e) => {
@@ -236,6 +254,22 @@ mod runtime {
                 });
             }
         };
+        if oauth {
+            if !claims["sub"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("user_"))
+                || !claims["client_id"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.len() <= 512)
+                || !claims["scope"]
+                    .as_str()
+                    .is_some_and(|s| s.split_whitespace().any(|v| v == "openid"))
+            {
+                return Ok("missing_oauth_identity_or_scope");
+            }
+            *identity = Some(claims);
+            return Ok("verified");
+        }
         let aud_ok = claims.get("aud").is_none()
             || claims["aud"] == "https://awg.dev"
             || claims["aud"]
@@ -263,11 +297,12 @@ mod runtime {
         {
             return Ok("missing_session_identity");
         }
+        *identity = Some(claims);
         Ok("verified")
     }
 
     #[event(fetch)]
-    pub async fn main(mut req: Request, _env: Env, _ctx: Context) -> Result<Response> {
+    pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         let path = req.path();
         if path == "/api/session" {
             if req.method() != Method::Get {
@@ -280,7 +315,7 @@ mod runtime {
             {
                 return response(r#"{"error":"Origin rejected"}"#, "application/json", 403);
             }
-            return match verified_web_session(&req).await {
+            return match verified_session(&req, false, &mut None).await {
                 Ok("verified") => response(
                     r#"{"authenticated":true,"clinicalAccess":false}"#,
                     "application/json",
@@ -298,13 +333,79 @@ mod runtime {
                 ),
             };
         }
-        if path == "/mcp" {
+        if path == "/.well-known/oauth-protected-resource/mcp"
+            || path == "/.well-known/oauth-protected-resource"
+        {
+            if req.method() != Method::Get && req.method() != Method::Head {
+                return response("Method not allowed", "text/plain", 405);
+            }
+            return response(&json!({"resource":"https://awg.dev/mcp","authorization_servers":[CLERK_ISSUER],"scopes_supported":["openid","offline_access"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
+        }
+        if path == "/api/pilot" {
+            if req
+                .headers()
+                .get("Origin")?
+                .is_some_and(|o| o != "https://awg.dev")
+            {
+                return response("{\"error\":\"Origin rejected\"}", "application/json", 403);
+            }
+            let mut identity = None;
+            match verified_session(&req, false, &mut identity).await {
+                Ok("verified") => {
+                    let actor = identity.as_ref().unwrap()["sub"].as_str().unwrap();
+                    let db = env.d1("AWG_DB")?;
+                    return match storage::web(&mut req, &db, actor).await {
+                        Ok((status, body)) => {
+                            response(&body.to_string(), "application/json", status)
+                        }
+                        Err(_) => response(
+                            "{\"error\":\"Workspace unavailable\"}",
+                            "application/json",
+                            503,
+                        ),
+                    };
+                }
+                Ok(_) => {
+                    return response("{\"error\":\"Sign in required\"}", "application/json", 401)
+                }
+                Err(_) => {
+                    return response(
+                        "{\"error\":\"Identity verification unavailable\"}",
+                        "application/json",
+                        503,
+                    )
+                }
+            }
+        }
+        if path == "/mcp" || path == "/mcp/demo" {
             if req
                 .headers()
                 .get("Origin")?
                 .is_some_and(|origin| origin != "https://awg.dev")
             {
                 return response("{\"error\":\"Origin rejected\"}", "application/json", 403);
+            }
+            let mut identity = None;
+            if path == "/mcp" {
+                match verified_session(&req, true, &mut identity).await {
+                    Ok("verified") => {}
+                    Ok(_) => {
+                        let mut res = response(
+                            "{\"error\":\"OAuth authorization required\"}",
+                            "application/json",
+                            401,
+                        )?;
+                        res.headers_mut().set("WWW-Authenticate", r#"Bearer resource_metadata="https://awg.dev/.well-known/oauth-protected-resource/mcp", scope="openid""#)?;
+                        return Ok(res);
+                    }
+                    Err(_) => {
+                        return response(
+                            "{\"error\":\"Identity verification unavailable\"}",
+                            "application/json",
+                            503,
+                        )
+                    }
+                }
             }
             if req.method() != Method::Post {
                 return response(
@@ -341,6 +442,18 @@ mod runtime {
                 Ok(v)=>v,
                 Err(_)=>return response("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}","application/json",400),
             };
+            if let Some(identity) = identity {
+                let db = env.d1("AWG_DB")?;
+                return match storage::mcp(&db, &identity, &input).await {
+                    Ok(Some(v)) => response(&v.to_string(), "application/json", 200),
+                    Ok(None) => Ok(Response::empty()?.with_status(202)),
+                    Err(_) => response(
+                        "{\"error\":\"Workspace unavailable\"}",
+                        "application/json",
+                        503,
+                    ),
+                };
+            }
             return match demo_rpc(&input) {
                 Some(v) => response(&v.to_string(), "application/json", 200),
                 None => Ok(Response::empty()?.with_status(202)),
@@ -362,7 +475,7 @@ mod runtime {
             "/assets/style.css" => response(include_str!("../web/dist/assets/style.css"),"text/css; charset=utf-8",200),
             "/assets/app.js" => response(include_str!("../web/dist/assets/app.js"),"text/javascript; charset=utf-8",200),
             "/api/demo/records" => response(&sample_bundle().to_string(),"application/fhir+json",200),
-            "/health" => response("{\"status\":\"ok\",\"mode\":\"synthetic-preview\",\"real_record_writes\":false,\"mcp_enabled\":true,\"mcp_mode\":\"synthetic-read-only\"}","application/json",200),
+            "/health" => response("{\"status\":\"ok\",\"mode\":\"synthetic-preview\",\"real_record_writes\":false,\"mcp_enabled\":true,\"mcp_mode\":\"oauth-synthetic-pilot\"}","application/json",200),
             _ => response("Not found","text/plain; charset=utf-8",404),
         }
     }

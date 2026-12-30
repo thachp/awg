@@ -59,6 +59,36 @@ function AuthControls() {
   return <div className="auth-controls"><Show when="signed-out"><SignInButton mode="redirect"><button className="button">Sign in</button></SignInButton><SignUpButton mode="redirect"><button className="button primary">Sign up</button></SignUpButton></Show><Show when="signed-in"><SessionStatus/><UserButton /></Show></div>;
 }
 
+type Pilot = { profile: boolean; records?: DemoObservation[]; audit?: Array<{at:string; source:string; operation:string; outcome:string}>; clients?: Array<{client_id:string;can_read:number;can_record:number;approved_at:string|null;revoked_at:string|null}> };
+function PrivateWorkspace() {
+  const {getToken,isSignedIn}=useAuth();
+  const [pilot,setPilot]=useState<Pilot>();
+  const [busy,setBusy]=useState(false);
+  const [err,setErr]=useState('');
+  async function request(action?: Record<string,string>) {
+    setBusy(true);setErr('');
+    try {
+      const token=await getToken();if(!token)throw Error('Sign in first');
+      const res=await fetch('/api/pilot',{method:action?'POST':'GET',headers:{Authorization:'Bearer '+token,...(action?{'Content-Type':'application/json'}:{})},body:action?JSON.stringify(action):undefined,cache:'no-store'});
+      const body=await res.json();
+      if(!res.ok)throw Error(typeof body.error==='string'?body.error:'Workspace unavailable');
+      setPilot(body);
+    }catch(e){setErr(e instanceof Error?e.message:'Workspace unavailable')}finally{setBusy(false)}
+  }
+  useEffect(()=>{if(isSignedIn)void request();},[isSignedIn,getToken]);
+  if(!isSignedIn)return null;
+  return <section id="private-workspace" className="connect-panel"><p className="eyebrow">PRIVATE TEST WORKSPACE</p><h2>Your own fictional records</h2><p>Try the account-specific workspace with fixed fictional samples. Do not enter real health information.</p>
+   {err&&<p role="alert" className="error">{err}</p>}
+   {!pilot?<button className="button" disabled={busy} onClick={()=>void request()}>Load workspace</button>:!pilot.profile?<button className="button primary" disabled={busy} onClick={()=>void request({action:'create_profile'})}>Create test workspace</button>:<>
+    <div className="actions"><button className="button primary" disabled={busy} onClick={()=>void request({action:'log_sample',kind:'pain',idempotencyKey:crypto.randomUUID()})}>Add sample pain entry</button><button className="button" disabled={busy} onClick={()=>void request({action:'log_sample',kind:'bp',idempotencyKey:crypto.randomUUID()})}>Add sample blood pressure</button><button className="button" disabled={busy} onClick={()=>void request()}>Refresh workspace</button></div>
+    <h3>Test records ({pilot.records?.length??0})</h3>{pilot.records?.length?pilot.records.map(r=><Row key={r.id} title={r.valueQuantity?'Sample pain':'Sample blood pressure'} detail={r.effectiveDateTime} status={r.valueQuantity?r.valueQuantity.value+'/10':r.component?.map(c=>c.valueQuantity.value).join('/')+' mmHg'}/>):<p>No sample records yet.</p>}
+    <h3>Connected assistants</h3><p>Connect using <strong>https://awg.dev/mcp</strong> with OAuth and call a private test tool to request access. Approve only clients you recognize. Approval permits reading and adding fixed fictional samples; revocation blocks later requests.</p>
+    {pilot.clients?.length?pilot.clients.map(c=><div className="row" key={c.client_id}><div style={{overflowWrap:'anywhere'}}><strong>{c.revoked_at?'Revoked':c.approved_at?'Approved':'Awaiting approval'}</strong><small>{c.client_id}</small></div>{!c.revoked_at&&<button className="button" disabled={busy} onClick={()=>void request({action:c.approved_at?'revoke_client':'approve_client',clientId:c.client_id})}>{c.approved_at?'Revoke':'Approve test access'}</button>}</div>):<p>No assistant requests yet.</p>}
+    <h3>Recent audit activity</h3>{pilot.audit?.map((a,i)=><Row key={i} title={a.operation} detail={a.at+' · '+a.source} status={a.outcome}/>)}
+   </>}{busy&&<p className="preview-note" role="status">Working…</p>}
+  </section>
+}
+
 function App() {
   const [view, setView] = useState<View>('all');
   const [records, setRecords] = useState<DemoRecord[]>([]);
@@ -86,7 +116,8 @@ function App() {
   return <>
     <header><a className="brand" href="/"><div className="logo" aria-hidden="true">a<span>.</span></div><div><strong>AWG</strong><small>A Wellness Guide</small></div></a><nav aria-label="Primary navigation"><a href="#overview">Overview</a><a href="#conditions">Conditions</a><a href="#timeline">Timeline</a></nav><AuthControls/></header>
     <main>
-      <p className="notice"><strong>Private health journal · Preview</strong> Fictional example data. Development account sign-in is available when configured; health recording, imports and sharing are disabled. MCP only exposes this fixed fictional dataset. Do not enter real health information.</p>
+      <p className="notice"><strong>Private health journal · Preview</strong> Fictional example data. Development account sign-in is available when configured; real health recording, imports and sharing are disabled. The account-specific workspace accepts fixed fictional samples only. Do not enter real health information.</p>
+      {publishableKey&&<Show when="signed-in"><PrivateWorkspace/></Show>}
       <section id="overview"><p className="eyebrow">YOUR HEALTH, IN CONTEXT</p><h1>Your day, one record at a time.</h1><p className="sub">A quiet, personal space to understand your symptoms, measurements and care over time.</p>
         <div className="toolbar"><h2>Health overview</h2><label htmlFor="view">Tracking view</label><select id="view" value={view} onChange={e => setView(e.target.value as View)}><option value="all">All conditions</option><option value="pain">Endometriosis</option><option value="bp">Hypertension</option></select></div>
         {error && <p role="alert" className="error">Unable to load the synthetic dataset. Please refresh.</p>}
