@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 #[cfg(target_arch = "wasm32")]
 mod storage;
+mod tracking;
 
 const PATIENT: &str = "demo-patient";
 const FHIR: &str = "http://loinc.org";

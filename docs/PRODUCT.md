@@ -1,6 +1,6 @@
 # AWG — Product Specification v0.1
 **Product name:** AWG · **Canonical host:** `awg.dev` · **MCP:** `https://awg.dev/mcp`
-**Status:** Synthetic preview deployed at awg.dev; authenticated patient record access and real-data pilot are not enabled.
+**Status:** Synthetic preview deployed at awg.dev with authenticated fictional workspaces and sample tracking, including review-first fixture import. Real patient records and general text/file import are not enabled.
 
 ## 1. Product vision
 A patient-owned chronic health journal, inspired by Wilhelmina. People record their lived experience through ordinary conversation or a simple website, see patterns across conditions, and privately share useful reports with their care team. The system organizes and summarizes their records; it does not diagnose, prescribe, or make treatment decisions.
