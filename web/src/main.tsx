@@ -1,6 +1,7 @@
 import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ClerkProvider, Show, SignInButton, SignUpButton, UserButton, useAuth } from '@clerk/react';
+import {useAuth} from './auth-client';
+import AuthPage, {AuthControls} from './AuthPages';
 import './styles.css';
 import PersonalJournal from './PersonalJournal';
 
@@ -34,32 +35,11 @@ function Row({ title, detail, status }: { title: string; detail: string; status:
   return <div className="row"><div><strong>{title}</strong><small>{detail}</small></div><span className="status">{status}</span></div>;
 }
 
-const publishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;
-
 function SessionStatus() {
-  const {getToken, isSignedIn} = useAuth();
-  const [status, setStatus] = useState<string>('checking');
-  useEffect(()=>{
-    if(!isSignedIn)return;
-    let active=true;
-    (async()=>{
-      try {
-        const token=await getToken();
-        if(!token) throw Error('No session');
-        const result=await fetch('/api/session',{headers:{Authorization:'Bearer '+token},cache:'no-store'});
-        if(active) { const body=await result.json().catch(()=>({})); setStatus(result.ok?'verified':typeof body.code==='string'?body.code:'service_unavailable'); }
-      }catch{if(active)setStatus('failed');}
-    })();
-    return ()=>{active=false;};
-  },[getToken,isSignedIn]);
-  return <span className="badge" role="status">{status==='verified'?'Session verified':status==='checking'?'Verifying…':'Session unverified (' + status + ')'}</span>;
+ const {isSignedIn}=useAuth(); const [status,setStatus]=useState('checking');
+ useEffect(()=>{if(isSignedIn)void fetch('/api/session',{credentials:'same-origin',cache:'no-store'}).then(r=>setStatus(r.ok?'verified':'unverified')).catch(()=>setStatus('unverified'))},[isSignedIn]);
+ return <span className="badge" role="status">Session {status}</span>;
 }
-
-function AuthControls() {
-  if (!publishableKey) return <span className="badge">Demo</span>;
-  return <div className="auth-controls"><Show when="signed-out"><SignInButton mode="redirect"><button className="button">Sign in</button></SignInButton><SignUpButton mode="redirect"><button className="button primary">Sign up</button></SignUpButton></Show><Show when="signed-in"><SessionStatus/><UserButton /></Show></div>;
-}
-
 type TestRecord = {id:string;meta?:{versionId?:string}; resourceType:string;effectiveDateTime?:string;recordedDate?:string; code?:{text?:string;coding?:Array<{display?:string;code:string}>}; valueQuantity?:Quantity;valueString?:string;component?:Array<{valueQuantity:Quantity}>;medicationCodeableConcept?:{text:string};status?:string;verificationStatus?:{coding:Array<{code:string}>}};
 type ImportBatch = {batch_id:string;status:string;requester_client_id:string;inserted_count:number;approval_mode?:string;variant?:string;candidates:Array<{row:number;record:TestRecord;duplicate:boolean}>;flagged:Array<{row:number;reason:string}>};
 type Pilot = { profile: boolean; privacyConsent?:{collection:string;sharing:string;requiredVersion:string}; deletionPending?:boolean; requestedAt?:string; activePurgedAt?:string|null; backupExpiryNotBefore?:string|null; records?: TestRecord[]; audit?: Array<{at:string; source:string; operation:string; outcome:string}>; clients?: Array<{client_id:string;can_read:number;can_record:number;can_export:number;can_revise:number;can_import:number;approved_at:string|null;revoked_at:string|null}>;imports?:ImportBatch[];autoImport?:boolean;report?:TestReport;trackerPreferences?:Array<{tracker:string;visible:number}>;accountRef?:string;shared?:Array<{patientId:string}>;caregivers?:{grants:Array<{recipient:string;revoked_at:string|null}>;invites:Array<{recipient:string;status:string;expires_at:string}>};voided?:Array<{resource_id:string;version:number;resource_type:string;effective_at:string}> };
@@ -98,7 +78,7 @@ function describeRecord(r:TestRecord) {
  return {title,detail:r.effectiveDateTime??r.recordedDate??'Time not supplied',status:value};
 }
 function PrivateWorkspace() {
-  const {getToken,isSignedIn}=useAuth();
+  const {isSignedIn}=useAuth();
   const [pilot,setPilot]=useState<Pilot>();
   const [kind,setKind]=useState('pain');
   const [variant,setVariant]=useState('basic');
@@ -114,8 +94,8 @@ function PrivateWorkspace() {
   async function request(action?: Record<string,string|boolean|number>) {
     setBusy(true);setErr('');
     try {
-      const token=await getToken();if(!token)throw Error('Sign in first');
-      const res=await fetch('/api/pilot',{method:action?'POST':'GET',headers:{Authorization:'Bearer '+token,...(action?{'Content-Type':'application/json'}:{})},body:action?JSON.stringify(action.action==='export_records'?{action:action.action}:action):undefined,cache:'no-store'});
+      if(!isSignedIn)throw Error('Sign in first');
+      const res=await fetch('/api/pilot',{method:action?'POST':'GET',credentials:'same-origin',headers:{...(action?{'Content-Type':'application/json'}:{})},body:action?JSON.stringify(action.action==='export_records'?{action:action.action}:action):undefined,cache:'no-store'});
       const body=await res.json();
       if(!res.ok)throw Error(typeof body.error==='string'?body.error:'Workspace unavailable');
       if(action?.action==='create_caregiver_invite'){setCreatedInvite(body);return}
@@ -134,7 +114,7 @@ function PrivateWorkspace() {
       setPilot(body);setSharedRecords(null);if(body.deletionPending){setHistory(null);setCreatedInvite(null);setDeleteConfirmation("");}
     }catch(e){setErr(e instanceof Error?e.message:'Workspace unavailable')}finally{setBusy(false)}
   }
-  useEffect(()=>{if(isSignedIn)void request();},[isSignedIn,getToken]);
+  useEffect(()=>{if(isSignedIn)void request();},[isSignedIn]);
   if(!isSignedIn)return null;
   return <section id="private-workspace" className="connect-panel"><p className="eyebrow">PRIVATE TEST WORKSPACE</p><h2>Your own fictional records</h2><p>Try the account-specific workspace with fixed fictional samples. Do not enter real health information.</p>
    {err&&<p role="alert" className="error">{err}</p>}
@@ -167,6 +147,7 @@ function PrivateWorkspace() {
 function SignedInWorkspaces(){ const [personalVisible,setPersonalVisible]=useState(false); return <><PersonalJournal onAvailable={setPersonalVisible}/>{personalVisible?<details><summary>Fictional test workspace (optional)</summary><PrivateWorkspace/></details>:<PrivateWorkspace/>}</> }
 
 function App() {
+  const {isSignedIn}=useAuth();
   const [view, setView] = useState<View>('all');
   const [records, setRecords] = useState<DemoRecord[]>([]);
   const [error, setError] = useState(false);
@@ -194,7 +175,7 @@ function App() {
     <header><a className="brand" href="/"><div className="logo" aria-hidden="true">a<span>.</span></div><div><strong>AWG</strong><small>A Wellness Guide</small></div></a><nav aria-label="Primary navigation"><a href="#overview">Overview</a><a href="#conditions">Conditions</a><a href="#timeline">Timeline</a></nav><AuthControls/></header>
     <main>
       <p className="notice"><strong>Private health journal · Preview</strong> The public examples and test workspace use fictional data only. If personal journals are available to your account, use their separate consent and logging controls. Never enter real health information into sample tools.</p>
-      {publishableKey&&<Show when="signed-in"><SignedInWorkspaces/></Show>}
+      {isSignedIn&&<><SessionStatus/><SignedInWorkspaces/></>}
       <section id="overview"><p className="eyebrow">YOUR HEALTH, IN CONTEXT</p><h1>Your day, one record at a time.</h1><p className="sub">A quiet, personal space to understand your symptoms, measurements and care over time.</p>
         <div className="toolbar"><h2>Health overview</h2><label htmlFor="view">Tracking view</label><select id="view" value={view} onChange={e => setView(e.target.value as View)}><option value="all">All conditions</option><option value="pain">Endometriosis</option><option value="bp">Hypertension</option></select></div>
         {error && <p role="alert" className="error">Unable to load the synthetic dataset. Please refresh.</p>}
@@ -217,4 +198,4 @@ function App() {
   </>;
 }
 const container = document.getElementById('root');
-if (container) createRoot(container).render(<StrictMode>{publishableKey ? <ClerkProvider publishableKey={publishableKey} telemetry={{disabled:true}}><App/></ClerkProvider> : <App/>}</StrictMode>);
+if (container) createRoot(container).render(<StrictMode>{["/sign-in","/sign-up","/consent","/reset-password"].includes(window.location.pathname)?<AuthPage/>:<App/>}</StrictMode>);

@@ -10,3 +10,6 @@
 /web/dist/
 
 .clerk/
+
+/auth-worker/node_modules/
+/auth-worker/.wrangler/

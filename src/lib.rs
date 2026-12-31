@@ -197,7 +197,7 @@ mod runtime {
             "camera=(), microphone=(), geolocation=()",
         )?;
         let csp = if content_type.starts_with("text/html") {
-            "default-src 'none'; script-src 'self' https://clerk.awg.dev https://challenges.cloudflare.com https://*.protect.clerk.com; connect-src 'self' https://clerk.awg.dev https://*.protect.clerk.com:*; img-src 'self' https://img.clerk.com data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; frame-src https://challenges.cloudflare.com https://*.protect.clerk.com; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+            "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
         } else {
             "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
         };
@@ -213,71 +213,65 @@ mod runtime {
         Ok(r)
     }
 
-    // Verify a Clerk web-session token on the server. This endpoint never grants
-    // clinical access; patient grants and audit storage are a later milestone.
-    const CLERK_ISSUER: &str = crate::auth::ISSUER;
+    const AUTH_ISSUER: &str = "https://awg.dev/api/auth";
     async fn verified_session(
         req: &Request,
+        env: &Env,
         oauth: bool,
         identity: &mut Option<Value>,
     ) -> Result<&'static str> {
-        let authorization = match req.headers().get("Authorization")? {
-            Some(v) => v,
-            None => return Ok("missing_token"),
-        };
-        let token = match authorization.strip_prefix("Bearer ") {
-            Some(v) if !v.is_empty() && v.len() <= 16384 => v,
-            _ => return Ok("invalid_bearer"),
-        };
-        let head = match crate::auth::header(token) {
-            Ok(h) => h,
-            Err(code) => return Ok(code),
-        };
-        if oauth != (head.typ.as_deref() == Some("at+jwt")) {
-            return Ok("invalid_token_type");
+        let headers = Headers::new();
+        if oauth {
+            let Some(a) = req.headers().get("Authorization")? else {
+                return Ok("missing_token");
+            };
+            if !a.starts_with("Bearer ") || a.len() > 16400 {
+                return Ok("invalid_bearer");
+            }
+            headers.set("Authorization", &a)?;
+            headers.set("X-AWG-Resource", &req.path())?;
+        } else {
+            // Cookie auth requires an exact Origin on every state-changing journal request.
+            if req.method() != Method::Get
+                && req.method() != Method::Head
+                && req.headers().get("Origin")?.as_deref() != Some("https://awg.dev")
+            {
+                return Ok("invalid_origin");
+            }
+            let Some(cookie) = req.headers().get("Cookie")? else {
+                return Ok("missing_session");
+            };
+            if cookie.len() > 16384 {
+                return Ok("invalid_cookie");
+            }
+            headers.set("Cookie", &cookie)?;
         }
-        if !oauth && head.typ.as_ref().is_some_and(|v| v != "JWT") {
-            return Ok("invalid_token_type");
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get).with_headers(headers);
+        let mut res = env
+            .service("AWG_AUTH")?
+            .fetch("https://awg.dev/internal/verify", Some(init))
+            .await?;
+        if res.status_code() == 401 {
+            return Ok("invalid_identity");
         }
-        let kid = head.kid.as_str();
-        let url = Url::parse(&format!("{CLERK_ISSUER}/.well-known/jwks.json"))?;
-        let mut resp = Fetch::Url(url).send().await?;
-        if resp.status_code() != 200 {
+        if res.status_code() != 200 {
             return Err(Error::RustError("Identity verification unavailable".into()));
         }
-        let jwks = resp.json::<Value>().await?;
-        let key = jwks["keys"].as_array().and_then(|keys| {
-            keys.iter().find(|k| {
-                k["kid"].as_str() == Some(kid)
-                    && k["kty"] == "RSA"
-                    && (k["alg"].is_null() || k["alg"] == "RS256")
-                    && (k["use"].is_null() || k["use"] == "sig")
-            })
-        });
-        let Some(key) = key else {
-            return Ok("unknown_signing_key");
-        };
-        let (Some(n), Some(e)) = (key["n"].as_str(), key["e"].as_str()) else {
-            return Ok("invalid_public_key");
-        };
-        if !crate::auth::verify_rs256(token, n, e).await? {
-            return Ok("invalid_signature");
+        let v = res.json::<Value>().await?;
+        let actor = v["sub"].as_str().unwrap_or("");
+        if !crate::auth::valid_mapped_actor(actor)
+            || (oauth
+                && (v["client_id"] != "https://chatgpt.com/oauth/client.json"
+                    || !v["scope"]
+                        .as_str()
+                        .is_some_and(|s| s.split_whitespace().any(|x| x == "openid"))))
+        {
+            return Ok("invalid_identity");
         }
-        let now = (worker::js_sys::Date::now() / 1000.0) as u64;
-        let resource = match req.path().as_str() {
-            "/mcp/connection-check" if oauth => "https://awg.dev/mcp/connection-check",
-            "/mcp/journal" if oauth => "https://awg.dev/mcp/journal",
-            _ => "https://awg.dev/mcp",
-        };
-        let claims =
-            match crate::auth::claims_after_signature_for_resource(token, oauth, now, resource) {
-                Ok(v) => v,
-                Err(code) => return Ok(code),
-            };
-        *identity = Some(claims);
+        *identity = Some(v);
         Ok("verified")
     }
-
     async fn limited(env: &Env, key: String) -> Result<bool> {
         Ok(!env.rate_limiter("AWG_RATE")?.limit(key).await?.success)
     }
@@ -311,6 +305,13 @@ mod runtime {
     #[event(fetch)]
     pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         let path = req.path();
+        let issuer = AUTH_ISSUER;
+        if path.starts_with("/api/auth/")
+            || path == "/.well-known/oauth-authorization-server/api/auth"
+        {
+            // Public auth API only. Never proxy the internal verification path.
+            return env.service("AWG_AUTH")?.fetch_request(req).await;
+        }
         if matches!(
             path.as_str(),
             "/api/session"
@@ -346,7 +347,7 @@ mod runtime {
             {
                 return response(r#"{"error":"Origin rejected"}"#, "application/json", 403);
             }
-            return match verified_session(&req, false, &mut None).await {
+            return match verified_session(&req, &env, false, &mut None).await {
                 Ok("verified") => response(
                     r#"{"authenticated":true,"clinicalAccess":false}"#,
                     "application/json",
@@ -368,13 +369,13 @@ mod runtime {
             if req.method() != Method::Get && req.method() != Method::Head {
                 return response("Method not allowed", "text/plain", 405);
             }
-            return response(&json!({"resource":"https://awg.dev/mcp/journal","authorization_servers":[CLERK_ISSUER],"scopes_supported":["openid"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
+            return response(&json!({"resource":"https://awg.dev/mcp/journal","authorization_servers":[issuer],"scopes_supported":["openid"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
         }
         if path == "/.well-known/oauth-protected-resource/mcp/connection-check" {
             if req.method() != Method::Get && req.method() != Method::Head {
                 return response("Method not allowed", "text/plain", 405);
             }
-            return response(&json!({"resource":"https://awg.dev/mcp/connection-check","authorization_servers":[CLERK_ISSUER],"scopes_supported":["openid"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
+            return response(&json!({"resource":"https://awg.dev/mcp/connection-check","authorization_servers":[issuer],"scopes_supported":["openid"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
         }
         if path == "/.well-known/oauth-protected-resource/mcp"
             || path == "/.well-known/oauth-protected-resource"
@@ -382,7 +383,7 @@ mod runtime {
             if req.method() != Method::Get && req.method() != Method::Head {
                 return response("Method not allowed", "text/plain", 405);
             }
-            return response(&json!({"resource":"https://awg.dev/mcp","authorization_servers":[CLERK_ISSUER],"scopes_supported":["openid"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
+            return response(&json!({"resource":"https://awg.dev/mcp","authorization_servers":[issuer],"scopes_supported":["openid"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
         }
         if path == "/api/pilot" || path == "/api/personal" {
             if req
@@ -393,7 +394,7 @@ mod runtime {
                 return response("{\"error\":\"Origin rejected\"}", "application/json", 403);
             }
             let mut identity = None;
-            match verified_session(&req, false, &mut identity).await {
+            match verified_session(&req, &env, false, &mut identity).await {
                 Ok("verified") => {
                     let actor = identity.as_ref().unwrap()["sub"].as_str().unwrap();
                     if limited(
@@ -462,7 +463,7 @@ mod runtime {
             }
             let mut identity = None;
             if path == "/mcp" || path == "/mcp/connection-check" || path == "/mcp/journal" {
-                match verified_session(&req, true, &mut identity).await {
+                match verified_session(&req, &env, true, &mut identity).await {
                     Ok("verified") => {}
                     Ok(_) => {
                         let mut res = response(
@@ -645,7 +646,7 @@ mod runtime {
             "/privacy" | "/privacy-policy" => public_page(include_str!("../web/pages/privacy.html")),
             "/consumer-health-privacy" => public_page(include_str!("../web/pages/consumer-health-privacy.html")),
             "/personal-privacy" => public_page(include_str!("../web/pages/personal-privacy.html")),
-            "/dashboard" => response(include_str!("../web/dist/index.html"),"text/html; charset=utf-8",200),
+            "/dashboard" | "/sign-in" | "/sign-up" | "/consent" | "/reset-password" => response(include_str!("../web/dist/index.html"),"text/html; charset=utf-8",200),
             "/assets/connect.js" => response(include_str!("../web/pages/connect.js"),"text/javascript; charset=utf-8",200),
             "/assets/style.css" => response(include_str!("../web/dist/assets/style.css"),"text/css; charset=utf-8",200),
             "/assets/app.js" => response(include_str!("../web/dist/assets/app.js"),"text/javascript; charset=utf-8",200),
@@ -659,13 +660,6 @@ mod runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn clerk_header_allows_numeric_extension_without_bypassing_rs256() {
-        let h = crate::auth::header("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InN5bnRoZXRpYy10ZXN0LWtleSIsIm9pYXQiOjE3ODAwMDAwMDB9.e30.eA").expect("Clerk numeric extension must parse");
-        assert_eq!(h.alg, "RS256");
-        assert_eq!(h.kid, "synthetic-test-key");
-        // This is a synthetic unsigned fixture: parsing a header alone grants no access.
-    }
     #[test]
     fn pain_score_bounds() {
         assert!(pain("x", "2026-12-30", 11, "").is_err());
