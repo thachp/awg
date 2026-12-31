@@ -258,10 +258,16 @@ mod runtime {
             return Ok("invalid_signature");
         }
         let now = (worker::js_sys::Date::now() / 1000.0) as u64;
-        let claims = match crate::auth::claims_after_signature(token, oauth, now) {
-            Ok(v) => v,
-            Err(code) => return Ok(code),
+        let resource = if oauth && req.path() == "/mcp/connection-check" {
+            "https://awg.dev/mcp/connection-check"
+        } else {
+            "https://awg.dev/mcp"
         };
+        let claims =
+            match crate::auth::claims_after_signature_for_resource(token, oauth, now, resource) {
+                Ok(v) => v,
+                Err(code) => return Ok(code),
+            };
         *identity = Some(claims);
         Ok("verified")
     }
@@ -301,7 +307,12 @@ mod runtime {
         let path = req.path();
         if matches!(
             path.as_str(),
-            "/api/session" | "/api/pilot" | "/api/personal" | "/mcp" | "/mcp/demo"
+            "/api/session"
+                | "/api/pilot"
+                | "/api/personal"
+                | "/mcp"
+                | "/mcp/demo"
+                | "/mcp/connection-check"
         ) {
             // Coarse pre-auth flood budget, route-isolated so the public demo cannot throttle private access.
             let ip = req
@@ -345,6 +356,12 @@ mod runtime {
                     503,
                 ),
             };
+        }
+        if path == "/.well-known/oauth-protected-resource/mcp/connection-check" {
+            if req.method() != Method::Get && req.method() != Method::Head {
+                return response("Method not allowed", "text/plain", 405);
+            }
+            return response(&json!({"resource":"https://awg.dev/mcp/connection-check","authorization_servers":[CLERK_ISSUER],"scopes_supported":["openid"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
         }
         if path == "/.well-known/oauth-protected-resource/mcp"
             || path == "/.well-known/oauth-protected-resource"
@@ -418,7 +435,7 @@ mod runtime {
                 }
             }
         }
-        if path == "/mcp" || path == "/mcp/demo" {
+        if path == "/mcp" || path == "/mcp/demo" || path == "/mcp/connection-check" {
             if req
                 .headers()
                 .get("Origin")?
@@ -427,7 +444,7 @@ mod runtime {
                 return response("{\"error\":\"Origin rejected\"}", "application/json", 403);
             }
             let mut identity = None;
-            if path == "/mcp" {
+            if path == "/mcp" || path == "/mcp/connection-check" {
                 match verified_session(&req, true, &mut identity).await {
                     Ok("verified") => {}
                     Ok(_) => {
@@ -436,7 +453,12 @@ mod runtime {
                             "application/json",
                             401,
                         )?;
-                        res.headers_mut().set("WWW-Authenticate", r#"Bearer resource_metadata="https://awg.dev/.well-known/oauth-protected-resource/mcp", scope="openid""#)?;
+                        let challenge = if path == "/mcp/connection-check" {
+                            r#"Bearer resource_metadata="https://awg.dev/.well-known/oauth-protected-resource/mcp/connection-check", scope="openid""#
+                        } else {
+                            r#"Bearer resource_metadata="https://awg.dev/.well-known/oauth-protected-resource/mcp", scope="openid""#
+                        };
+                        res.headers_mut().set("WWW-Authenticate", challenge)?;
                         return Ok(res);
                     }
                     Err(_) => {
@@ -482,6 +504,20 @@ mod runtime {
                 Ok(v)=>v,
                 Err(_)=>return response("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}","application/json",400),
             };
+            // Isolated diagnostic resource: fixed fictional data only. The token audience has
+            // already been checked against this exact connection-check URL. Never touch D1 journals.
+            if path == "/mcp/connection-check" {
+                return match demo_rpc(&input) {
+                    Some(mut v) => {
+                        if input["method"] == "initialize" && v.get("result").is_some() {
+                            v["result"]["serverInfo"]["name"] = json!("awg-connection-check");
+                            v["result"]["instructions"] = json!("Authenticated connectivity check. Fixed fictional examples only; no journal access or record writing.");
+                        }
+                        response(&v.to_string(), "application/json", 200)
+                    }
+                    None => Ok(Response::empty()?.with_status(202)),
+                };
+            }
             if let Some(identity) = identity {
                 let actor = identity["sub"].as_str().unwrap_or("");
                 if limited(

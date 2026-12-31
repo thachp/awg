@@ -67,6 +67,23 @@ fn audience(v: &Value, want: &str) -> bool {
             .is_some_and(|a| a.iter().all(Value::is_string) && a.iter().any(|x| x == want))
 }
 pub fn claims_after_signature(token: &str, oauth: bool, now: u64) -> Result<Value, &'static str> {
+    claims_after_signature_for_resource(token, oauth, now, "https://awg.dev/mcp")
+}
+
+pub fn claims_after_signature_for_resource(
+    token: &str,
+    oauth: bool,
+    now: u64,
+    resource: &str,
+) -> Result<Value, &'static str> {
+    if oauth
+        && !matches!(
+            resource,
+            "https://awg.dev/mcp" | "https://awg.dev/mcp/connection-check"
+        )
+    {
+        return Err("invalid_audience");
+    }
     let (_, payload, _) = parts(token)?;
     let bytes = URL_SAFE_NO_PAD
         .decode(payload)
@@ -90,11 +107,7 @@ pub fn claims_after_signature(token: &str, oauth: bool, now: u64) -> Result<Valu
         return Err("missing_user_identity");
     }
     if oauth {
-        if !c
-            .aud
-            .as_ref()
-            .is_some_and(|a| audience(a, "https://awg.dev/mcp"))
-        {
+        if !c.aud.as_ref().is_some_and(|a| audience(a, resource)) {
             return Err("invalid_audience");
         }
         if !c
@@ -226,6 +239,27 @@ mod tests {
                 "{k}"
             );
         }
+    }
+    #[test]
+    fn diagnostic_resource_audience_is_separate() {
+        let c = json!({"iss":ISSUER,"sub":"user_test","aud":"https://awg.dev/mcp/connection-check","exp":1050,"client_id":"client","scope":"openid"});
+        let token = jwt(hdr(), c);
+        assert!(claims_after_signature_for_resource(
+            &token,
+            true,
+            1000,
+            "https://awg.dev/mcp/connection-check"
+        )
+        .is_ok());
+        assert!(claims_after_signature(&token, true, 1000).is_err());
+        let c = json!({"iss":ISSUER,"sub":"user_test","aud":"https://awg.dev/mcp","exp":1050,"client_id":"client","scope":"openid"});
+        assert!(claims_after_signature_for_resource(
+            &jwt(hdr(), c),
+            true,
+            1000,
+            "https://awg.dev/mcp/connection-check"
+        )
+        .is_err());
     }
     #[test]
     fn oauth_claims() {
