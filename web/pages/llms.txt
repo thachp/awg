@@ -21,8 +21,3 @@ AWG is a personal tracking tool, not a healthcare provider, diagnostic system, o
 - [Consumer health data privacy policy](https://awg.dev/consumer-health-privacy): Health data collection, sharing, and user rights.
 - [Personal journal privacy choices](https://awg.dev/personal-privacy): Personal journal and connected-assistant privacy information.
 - [Terms of service](https://awg.dev/terms): Conditions for using AWG.
-
-## Optional
-
-- [Sample dashboard](https://awg.dev/demo): Explore fictional examples without signing in.
-- [Public fictional MCP demo](https://awg.dev/mcp/demo): Read-only, no authentication. This is separate from the real journal connection. Grok supports the fictional demo only, including when connected through OAuth at https://awg.dev/mcp. Never submit real health information to the demo.

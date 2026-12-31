@@ -21,8 +21,8 @@ try{
  const get=(path,cookie)=> mf.dispatchFetch(origin+path,{headers:cookie?{cookie}:{}});
  const post=(path,body,cookie)=>mf.dispatchFetch(origin+path,{method:"POST",headers:{origin,"content-type":"application/json",...(cookie?{cookie}:{})},body:JSON.stringify(body)});
  assert.equal((await get("/health")).status,200);
- const llms=await get("/llms.txt");assert.equal(llms.status,200);assert.match(llms.headers.get("content-type"),/^text\/plain/);const guide=await llms.text();assert.match(guide,/^# AWG/);assert.ok(guide.includes("https://awg.dev/mcp")&&guide.includes("https://awg.dev/mcp/demo"));assert.match(guide,/Grok supports the fictional demo only/);
- assert.match(await (await get("/")).text(),/<link rel="describedby" href="\/llms.txt"/);
+ const llms=await get("/llms.txt");assert.equal(llms.status,200);assert.match(llms.headers.get("content-type"),/^text\/plain/);const guide=await llms.text();assert.match(guide,/^# AWG/);assert.ok(guide.includes("https://awg.dev/mcp"));assert.doesNotMatch(guide,/\bdemo\b/i);assert.match(guide,/Private access is supported for ChatGPT and Claude/);
+ const home=await (await get("/")).text();assert.match(home,/<link rel="describedby" href="\/llms.txt"/);assert.doesNotMatch(home,/\bdemo\b/i);assert.match(home,/Review https:\/\/awg.dev\/llms.txt for setup guidance/);
  assert.equal((await post("/llms.txt",{})).status,405);
 
  const cryptoReadiness=await get("/health/crypto");assert.equal(cryptoReadiness.status,200);assert.deepEqual(await cryptoReadiness.json(),{status:"ok",synthetic_only:true});
