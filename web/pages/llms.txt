@@ -7,7 +7,7 @@ AWG is a personal tracking tool, not a healthcare provider, diagnostic system, o
 ### Connect an assistant
 
 - Private journal MCP endpoint: https://awg.dev/mcp (OAuth; remote MCP over HTTP).
-- Private access is supported for ChatGPT and Claude on accounts that allow custom MCP connections. Sign in, actively accept collection consent, review the assistant-specific privacy choices, and approve the desired read and write permissions.
+- Private access is supported for ChatGPT and Claude on accounts that allow custom MCP connections. During OAuth, sign in or create an account, actively accept collection consent, select display preferences, and approve the desired assistant-specific read and write permissions. AWG creates a new journal during this onboarding flow; no dashboard visit is required.
 - Private access for additional MCP clients requires a separately reviewed OAuth integration.
 - Discover available tools after connecting. Confirm that private tools and the intended permission are available before reading or recording real information. If private connection or authorization fails, explain the blocker and how to resolve it; do not submit real information.
 - Use the journal only for information the user wants to record or retrieve. Preserve original measurements and observation times when supplied; ask about missing or ambiguous details rather than inventing them.

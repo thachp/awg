@@ -21,7 +21,11 @@ test("verified email, live sessions, pinned signed client discovery, and MCP PKC
  await migrations.runMigrations();
  const req=(path:string,body?:unknown,cookie?:string)=>auth.handler(new Request(origin+path,{method:body===undefined?"GET":"POST",headers:{origin,"content-type":"application/json",...(cookie?{cookie}:{})},body:body===undefined?undefined:JSON.stringify(body)}));
  const account={name:"Fictional User",email:"fixture@example.invalid",password:"fictional-password-1234"};
- const signup=await req("/api/auth/sign-up/email",account);
+ // A brand-new account starts at the assistant authorization endpoint, not the dashboard.
+ const initialQuery=new URLSearchParams({client_id:CHATGPT,response_type:"code",redirect_uri:CALLBACK,scope:"openid offline_access",resource:origin+"/mcp",code_challenge:await digest("fictional-onboarding-verifier-12345678901234567890"),code_challenge_method:"S256",state:"new-account",prompt:"consent"});
+ const initial=await req("/api/auth/oauth2/authorize?"+initialQuery);const initialLogin=new URL(initial.headers.get("location")!,origin);
+ assert.equal(initialLogin.pathname,"/sign-in");assert.ok(initialLogin.searchParams.has("sig"));
+ const signup=await req("/api/auth/sign-up/email",{...account,callbackURL:initialLogin.href,oauth_query:initialLogin.search.slice(1)});
  assert.equal(signup.status,200,await signup.clone().text());
  assert.equal(deliveries.length,1);
  assert.equal(deliveries[0].kind,"verify");
@@ -29,8 +33,10 @@ test("verified email, live sessions, pinned signed client discovery, and MCP PKC
  assert.notEqual(before.status,200);
  const verify=await auth.handler(new Request(deliveries[0].url));
  assert.ok(verify.status>=200&&verify.status<400,await verify.clone().text());
- const login=await req("/api/auth/sign-in/email",{email:account.email,password:account.password});
+ assert.equal(new URL(verify.headers.get("location")!,origin).href,initialLogin.href,"email verification must preserve the signed assistant flow");
+ const login=await req("/api/auth/sign-in/email",{email:account.email,password:account.password,callbackURL:origin+"/consent"+initialLogin.search,oauth_query:initialLogin.search.slice(1)});
  assert.equal(login.status,200,await login.clone().text());
+ const resumed=await login.clone().json() as {url:string};assert.equal(new URL(resumed.url,origin).pathname,"/consent");
  const cookie=login.headers.getSetCookie().map(x=>x.split(";")[0]).join("; ");
  const actor=await verifyBrowser(auth,new Headers({cookie}));
  assert.match(actor?.sub??"",/^ba_[a-f0-9]{32}$/);

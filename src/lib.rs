@@ -338,7 +338,7 @@ mod runtime {
         let mut status = if gate.mcp {
             let p = crate::personal::onboarding_state(&db, &ledger, actor, gate).await?;
             let grant = &p["assistants"][assistant.key()];
-            json!({"mode":p["mode"],"blocked":p["blocked"]==true||p["deleted"]==true,"collection":p["collection"]==true,"sharing":grant["read"]==true||grant["write"]==true,"read":grant["read"]==true,"write":grant["write"]==true,"policyVersion":p["policyVersion"]})
+            json!({"mode":p["mode"],"blocked":p["blocked"]==true||p["deleted"]==true,"collection":p["collection"]==true,"hasJournal":p["hasJournal"]==true,"sharing":grant["read"]==true||grant["write"]==true,"read":grant["read"]==true,"write":grant["write"]==true,"policyVersion":p["policyVersion"]})
         } else {
             if assistant != crate::assistant_client::Assistant::ChatGpt {
                 return Ok(
@@ -358,6 +358,7 @@ mod runtime {
         status["ready"] = json!(
             status["blocked"] == false
                 && status["collection"] == true
+                && (status["mode"]=="fictional" || status["hasJournal"]==true)
                 && status["sharing"] == true
                 && pref.is_some()
         );
@@ -862,7 +863,7 @@ mod runtime {
                     Ok(result)
                 } else if personal_on && !gate.fixture {
                     Ok(Some(
-                        json!({"jsonrpc":"2.0","id":input["id"],"result":{"content":[{"type":"text","text":"The fictional test workspace is no longer part of the personal journal. Refresh your tools and use the personal journal tools. The public demo remains at https://awg.dev/mcp/demo."}],"isError":true}}),
+                        json!({"jsonrpc":"2.0","id":input["id"],"result":{"content":[{"type":"text","text":"This tool is obsolete. Reconnect AWG using https://awg.dev/mcp with OAuth, complete journal setup and refresh the personal journal tools."}],"isError":true}}),
                     ))
                 } else {
                     storage::private_mcp(&db, &ledger, &identity, &input).await

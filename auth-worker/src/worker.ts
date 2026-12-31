@@ -1,5 +1,5 @@
 import {WorkerEntrypoint} from "cloudflare:workers";
-import {makeAuth,verifyBrowser,verifyOAuth,validNewActor} from "./auth";
+import {makeAuth,verifyBrowser,verifyOAuth,validNewActor,CHATGPT,CLAUDE,CLAUDE_CONFIDENTIAL} from "./auth";
 import type {Identity} from "./auth";
 type Env = {AUTH_DB:D1Database;BETTER_AUTH_SECRET:string;GOOGLE_CLIENT_ID?:string;GOOGLE_CLIENT_SECRET?:string;AUTH_ORIGIN:string;AUTH_EMAIL?:SendEmail;AUTH_FROM?:string;AUTH_ALLOW_NEW_ACCOUNTS?:string};
 const json=(body:unknown,status=200)=>Response.json(body,{status,headers:{"cache-control":"no-store","x-content-type-options":"nosniff"}});
@@ -29,6 +29,20 @@ export default {
      const url=new URL(request.url); const auth=authFor(env);
      if(url.origin!==env.AUTH_ORIGIN) return json({error:"Invalid host"},400);
      if (["/api/auth/passkey/generate-register-options","/api/auth/passkey/verify-registration"].includes(url.pathname) && !await verifyBrowser(auth,request.headers)) return json({error:"Verified account required"},401);
+     // Reconnects must run AWG onboarding, even when Better Auth has an
+     // older OAuth identity consent. Only interactive authorization requests
+     // for reviewed private clients are affected; refresh and token exchange
+     // remain unchanged. Better Auth still validates the exact redirect and PKCE.
+     if(request.method==="GET" && url.pathname==="/api/auth/oauth2/authorize" &&
+       url.searchParams.getAll("client_id").length===1 &&
+       [CHATGPT,CLAUDE,CLAUDE_CONFIDENTIAL].includes(url.searchParams.get("client_id")??"") &&
+       url.searchParams.getAll("prompt").length<=1){
+       const prompts=(url.searchParams.get("prompt")??"").split(/\s+/).filter(Boolean);
+       if(!prompts.includes("none")&&!prompts.includes("consent")){
+         url.searchParams.set("prompt",[...prompts,"consent"].join(" "));
+         return auth.handler(new Request(url,request));
+       }
+     }
      if(url.pathname.startsWith("/api/auth/")||url.pathname==="/.well-known/oauth-authorization-server/api/auth") return auth.handler(request);
      return json({error:"Not found"},404);
    } catch {return json({error:"Identity service unavailable"},503);}

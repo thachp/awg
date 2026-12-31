@@ -32,10 +32,19 @@ try{
  const meta=await get("/.well-known/oauth-protected-resource/mcp");
  const metadata=await meta.json();assert.equal(metadata.authorization_servers[0],origin+"/api/auth");assert.equal(metadata.resource,origin+"/mcp");
  assert.equal((await get("/.well-known/oauth-authorization-server/api/auth")).status,200);
+ const client=grokMode?"https://grok.com/oauth/mcp-client.json":claudeMode?"https://claude.ai/oauth/mcp-oauth-client-metadata":"https://chatgpt.com/oauth/client.json", cb=grokMode?"https://grok.com/connectors-oauth-exchange-code/":claudeMode?"https://claude.ai/api/mcp/auth_callback":"https://chatgpt.com/connector_platform_oauth_redirect";
+ const setupPath="/api/assistant-onboarding?client_id="+encodeURIComponent(client);
+ const verifier="fictional-test-pkce-verifier-1234567890123456789";
+ const challenge=Buffer.from(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(verifier))).toString("base64url");
+ const query=new URLSearchParams({client_id:client,response_type:"code",redirect_uri:cb,scope:"openid offline_access",resource:origin+"/mcp",code_challenge:challenge,code_challenge_method:"S256",state:"fictional-state"});
+ const authStart=await mf.dispatchFetch(origin+"/api/auth/oauth2/authorize?"+query,{redirect:"manual"});assert.equal(authStart.status,302);
+ const signIn=new URL(authStart.headers.get("location"),origin);assert.equal(signIn.pathname,"/sign-in");assert.ok(signIn.searchParams.has("sig"));
+ if(!grokMode)assert.match(signIn.searchParams.get("prompt"),/consent/);
+ const signed=signIn.search.slice(1);
  const account={name:"Fictional User",email:"fixture@example.invalid",password:"fictional-stack-password-1234"};
- const signup=await post("/api/auth/sign-up/email",account);assert.equal(signup.status,200,await signup.clone().text());
+ const signup=await post("/api/auth/sign-up/email",{...account,callbackURL:origin+"/sign-in?"+signed,oauth_query:signed});assert.equal(signup.status,200,await signup.clone().text());
  const db=await mf.getD1Database("AUTH_DB","auth");await db.prepare('UPDATE "user" SET emailVerified=1 WHERE email=?').bind(account.email).run();
- const login=await post("/api/auth/sign-in/email",{email:account.email,password:account.password});assert.equal(login.status,200,await login.clone().text());
+ const login=await post("/api/auth/sign-in/email",{email:account.email,password:account.password,callbackURL:origin+"/consent?"+signed,oauth_query:signed});assert.equal(login.status,200,await login.clone().text());const loginReply=await login.json();assert.ok(loginReply.url,"sign-in must return OAuth consent continuation");
  const cookie=login.headers.getSetCookie().map(x=>x.split(";")[0]).join("; ");
  assert.equal((await get("/api/session",cookie)).status,200);
  const prefs=await post("/api/preferences",{unitSystem:"metric",timezone:"America/Los_Angeles"},cookie);assert.equal(prefs.status,200,await prefs.clone().text());
@@ -43,16 +52,9 @@ try{
  const bad=await mf.dispatchFetch(origin+"/api/preferences",{method:"POST",headers:{origin:"https://elsewhere.invalid",cookie,"content-type":"application/json"},body:JSON.stringify({unitSystem:"imperial",timezone:"UTC"})});assert.equal(bad.status,403);
  assert.equal((await get("/api/personal",cookie)).status,realMode?200:404);
  const read=await post("/mcp",{jsonrpc:"2.0",id:1,method:"tools/list"},cookie);assert.equal(read.status,401);
- const client=grokMode?"https://grok.com/oauth/mcp-client.json":claudeMode?"https://claude.ai/oauth/mcp-oauth-client-metadata":"https://chatgpt.com/oauth/client.json", cb=grokMode?"https://grok.com/connectors-oauth-exchange-code/":claudeMode?"https://claude.ai/api/mcp/auth_callback":"https://chatgpt.com/connector_platform_oauth_redirect";
- const setupPath="/api/assistant-onboarding?client_id="+encodeURIComponent(client);
- const verifier="fictional-test-pkce-verifier-1234567890123456789";
- const challenge=Buffer.from(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(verifier))).toString("base64url");
- const query=new URLSearchParams({client_id:client,response_type:"code",redirect_uri:cb,scope:"openid offline_access",resource:origin+"/mcp",code_challenge:challenge,code_challenge_method:"S256",state:"fictional-state"});
- const authz=await mf.dispatchFetch(origin+"/api/auth/oauth2/authorize?"+query,{headers:{cookie},redirect:"manual"});
- assert.equal(authz.status,302,await authz.clone().text());
- const loc=new URL(authz.headers.get("location"),origin);
+ const loc=new URL(loginReply.url,origin);
  assert.equal(loc.pathname,"/consent");
- const checklist=await get(setupPath,cookie);assert.equal(checklist.status,200);const choice=await checklist.json();assert.equal(choice.collection,false);assert.equal(choice.sharing,false);assert.equal(choice.ready,grokMode);
+ const checklist=await get(setupPath,cookie);assert.equal(checklist.status,200);const choice=await checklist.json();assert.equal(choice.collection,false);assert.equal(choice.sharing,false);assert.equal(choice.ready,grokMode);if(realMode&&!grokMode)assert.equal(choice.hasJournal,false);
  if(!grokMode){
  const incomplete=await post("/api/auth/oauth2/consent",{accept:true,oauth_query:loc.search.slice(1)},cookie);assert.equal(incomplete.status,403);
  const acceptedCollection=await post(realMode?"/api/personal":"/api/pilot",realMode?{action:"accept_collection",policyVersion:choice.policyVersion,adultSelf:true,usResident:true}:{action:"set_consent",choice:"collection",state:"accepted",version:choice.policyVersion},cookie);assert.equal(acceptedCollection.status,200);
@@ -63,10 +65,12 @@ try{
   assert.equal((await post("/api/personal",{action:"set_assistant",provider:"claude",read:true,write:true,acknowledged:true,policyVersion:choice.policyVersion},cookie)).status,403,"Claude notice version required");
  }
  const acceptedSharing=await post(realMode?"/api/personal":"/api/pilot",realMode?{action:"set_assistant",provider:claudeMode?"claude":"chatgpt",providerConsentVersion:claudeMode?"anthropic-2026-12-31-v1":undefined,policyVersion:choice.policyVersion,read:true,write:true,acknowledged:true}:{action:"set_consent",choice:"sharing",state:"accepted",version:choice.policyVersion},cookie);assert.equal(acceptedSharing.status,200);
- assert.equal((await (await get(setupPath,cookie)).json()).ready,true);
+ const ready=await (await get(setupPath,cookie)).json();assert.equal(ready.ready,true);if(realMode)assert.equal(ready.hasJournal,true);
  }else{assert.equal(choice.mode,"public-demo");}
  const consent=await post("/api/auth/oauth2/consent",{accept:true,oauth_query:loc.search.slice(1)},cookie);assert.equal(consent.status,200,await consent.clone().text());
  const callback=new URL((await consent.json()).url);assert.equal(callback.origin,new URL(cb).origin);assert.equal(callback.pathname,new URL(cb).pathname);const code=callback.searchParams.get("code");assert.ok(code);
+ if(!grokMode){const reconnect=await mf.dispatchFetch(origin+"/api/auth/oauth2/authorize?"+query,{headers:{cookie},redirect:"manual"});assert.equal(reconnect.status,302);assert.equal(new URL(reconnect.headers.get("location"),origin).pathname,"/consent","prior OAuth consent must not skip AWG onboarding");}
+ console.log("PASS: assistant-first signup and sign-in continue to onboarding; no dashboard visit");
  const fixture=JSON.parse(await readFile(root+"/client-test-fixture.json","utf8"));
  const tokenUrl=origin+"/api/auth/oauth2/token"; const signKey=await importJWK(fixture.privateJwk,"RS256");
  const signedAssertion=()=>new SignJWT({}).setProtectedHeader({alg:"RS256",kid:fixture.kid}).setIssuer(client).setSubject(client).setAudience(tokenUrl).setIssuedAt().setExpirationTime("2m").setJti(crypto.randomUUID()).sign(signKey);

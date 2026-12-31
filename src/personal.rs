@@ -190,7 +190,7 @@ async fn page(
     let off = off.to_string();
     let res=db.batch(vec![q(db,&format!("SELECT 1 AS allowed WHERE {where_sql}"),&[h,VERSION,c])?,q(db,&format!("SELECT resource_id,effective_at,resource_json,voided_at FROM personal_records WHERE owner_hash=?1 AND {where_sql} {} ORDER BY julianday(effective_at) DESC,resource_id LIMIT 101 OFFSET CAST(?4 AS INTEGER)",if include_voided{""}else{"AND voided_at IS NULL"}),&[h,VERSION,c,&off])?,q(db,&format!("INSERT INTO personal_audit(owner_hash,source,operation,recipient_ref) SELECT ?1,?4,?5,NULLIF(?3,'') WHERE {where_sql}"),&[h,VERSION,c,source,op])?]).await?;
     if res[0].results::<Value>()?.is_empty() {
-        return Ok(error("Personal journal access not approved. Review collection and assistant permissions in the dashboard."));
+        return Ok(error("Personal journal read access is not approved. Reconnect AWG in your assistant and complete journal setup and read permission during OAuth."));
     }
     let rows = res[1].results::<Value>()?;
     let next = if rows.len() > 100 {
@@ -260,7 +260,7 @@ async fn log(
     .await?;
     let Some(j) = sc else {
         return Ok(error(
-            "Personal collection or assistant writing has not been approved",
+            "Personal collection or assistant writing has not been approved. Reconnect AWG in your assistant and complete journal setup and write permission during OAuth.",
         ));
     };
     let id = key;
