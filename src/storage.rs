@@ -364,7 +364,7 @@ async fn web_action(db: &D1Database, actor: &str, v: &Value) -> Result<(u16, Val
             }
             exported["disclosureRecipients"] = json!(recipients);
             exported["consentHistory"] = json!(choices);
-            exported["serviceProviders"] = json!([{"name":"Cloudflare","contact":"https://www.cloudflare.com/privacypolicy/"},{"name":"Clerk","contact":"https://clerk.com/legal/privacy"}]);
+            exported["serviceProviders"] = json!([{"name":"Cloudflare","contact":"https://www.cloudflare.com/privacypolicy/"},{"name":"Google (optional sign-in)","contact":"https://policies.google.com/privacy"}]);
             exported["disclosureNote"]=json!("Only disclosures recorded after this feature launched are listed. Recipient references are account or OAuth client identifiers, not verified provider contact details. Contact privacy@awg.dev for a complete manual rights request.");
             return Ok((200, exported));
         }

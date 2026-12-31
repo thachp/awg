@@ -251,7 +251,7 @@ mod runtime {
         let mut init = RequestInit::new();
         init.with_method(Method::Get).with_headers(headers);
         let mut res = env
-            .service("AWG_AUTH")?
+            .service("AWG_AUTH_VERIFY")?
             .fetch("https://awg.dev/internal/verify", Some(init))
             .await?;
         if res.status_code() == 401 {
@@ -669,16 +669,41 @@ mod runtime {
         match path.as_str() {
             "/" => public_page(include_str!("../web/pages/home.html")),
             "/terms" | "/terms-of-service" => public_page(include_str!("../web/pages/terms.html")),
-            "/privacy" | "/privacy-policy" => public_page(include_str!("../web/pages/privacy.html")),
-            "/consumer-health-privacy" => public_page(include_str!("../web/pages/consumer-health-privacy.html")),
+            "/privacy" | "/privacy-policy" => {
+                public_page(include_str!("../web/pages/privacy.html"))
+            }
+            "/consumer-health-privacy" => {
+                public_page(include_str!("../web/pages/consumer-health-privacy.html"))
+            }
             "/personal-privacy" => public_page(include_str!("../web/pages/personal-privacy.html")),
-            "/dashboard" | "/sign-in" | "/sign-up" | "/consent" | "/reset-password" => response(include_str!("../web/dist/index.html"),"text/html; charset=utf-8",200),
-            "/assets/connect.js" => response(include_str!("../web/pages/connect.js"),"text/javascript; charset=utf-8",200),
-            "/assets/style.css" => response(include_str!("../web/dist/assets/style.css"),"text/css; charset=utf-8",200),
-            "/assets/app.js" => response(include_str!("../web/dist/assets/app.js"),"text/javascript; charset=utf-8",200),
-            "/api/demo/records" => response(&sample_bundle().to_string(),"application/fhir+json",200),
-            "/health" => response("{\"status\":\"ok\",\"mode\":\"synthetic-preview\",\"real_record_writes\":false,\"mcp_enabled\":true,\"mcp_mode\":\"oauth-synthetic-pilot\"}","application/json",200),
-            _ => response("Not found","text/plain; charset=utf-8",404),
+            "/dashboard" | "/sign-in" | "/sign-up" | "/consent" | "/reset-password" => response(
+                include_str!("../web/dist/index.html"),
+                "text/html; charset=utf-8",
+                200,
+            ),
+            "/assets/connect.js" => response(
+                include_str!("../web/pages/connect.js"),
+                "text/javascript; charset=utf-8",
+                200,
+            ),
+            "/assets/style.css" => response(
+                include_str!("../web/dist/assets/style.css"),
+                "text/css; charset=utf-8",
+                200,
+            ),
+            "/assets/app.js" => response(
+                include_str!("../web/dist/assets/app.js"),
+                "text/javascript; charset=utf-8",
+                200,
+            ),
+            "/api/demo/records" => {
+                response(&sample_bundle().to_string(), "application/fhir+json", 200)
+            }
+            "/health" => {
+                let gate = personal_gate(&env, "");
+                response(&json!({"status":"ok","mode":if gate.collect {"personal-journal"}else{"synthetic-preview"},"real_record_writes":gate.collect,"real_mcp_enabled":gate.mcp,"mcp_enabled":true,"auth_provider":"better-auth"}).to_string(),"application/json",200)
+            }
+            _ => response("Not found", "text/plain; charset=utf-8", 404),
         }
     }
 }

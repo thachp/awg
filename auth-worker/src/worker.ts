@@ -1,3 +1,4 @@
+import {WorkerEntrypoint} from "cloudflare:workers";
 import {makeAuth,verifyBrowser,verifyOAuth,validNewActor} from "./auth";
 import type {Identity} from "./auth";
 type Env = {AUTH_DB:D1Database;BETTER_AUTH_SECRET:string;GOOGLE_CLIENT_ID?:string;GOOGLE_CLIENT_SECRET?:string;AUTH_ORIGIN:string;AUTH_EMAIL?:SendEmail;AUTH_FROM?:string;AUTH_ALLOW_NEW_ACCOUNTS?:string};
@@ -26,7 +27,19 @@ export default {
  async fetch(request:Request,env:Env):Promise<Response>{
    try{
      const url=new URL(request.url); const auth=authFor(env);
-     if(url.pathname==="/internal/verify" && request.method==="GET"){
+     if(url.origin!==env.AUTH_ORIGIN) return json({error:"Invalid host"},400);
+     if(url.pathname.startsWith("/api/auth/")||url.pathname==="/.well-known/oauth-authorization-server/api/auth") return auth.handler(request);
+     return json({error:"Not found"},404);
+   } catch {return json({error:"Identity service unavailable"},503);}
+ }
+};
+
+// Named service-binding entrypoint; not addressable through public Worker routes.
+export class VerifyIdentity extends WorkerEntrypoint<Env> {
+  async fetch(request:Request):Promise<Response>{
+    const env=this.env;
+    try { const url=new URL(request.url);const auth=authFor(env);
+     if(url.origin===env.AUTH_ORIGIN && url.pathname==="/internal/verify" && request.method==="GET"){
        const path=request.headers.get("x-awg-resource");
        let result:Identity|null;
        if(path){
@@ -38,9 +51,7 @@ export default {
        const mapped=await mapIdentity(env,result);
        return mapped?json(mapped):json({error:"Identity not authorized"},401);
      }
-     if(url.origin!==env.AUTH_ORIGIN) return json({error:"Invalid host"},400);
-     if(url.pathname.startsWith("/api/auth/")||url.pathname==="/.well-known/oauth-authorization-server/api/auth") return auth.handler(request);
-     return json({error:"Not found"},404);
-   } catch {return json({error:"Identity service unavailable"},503);}
- }
-};
+      return json({error:"Not found"},404);
+    } catch {return json({error:"Identity service unavailable"},503);}
+  }
+}

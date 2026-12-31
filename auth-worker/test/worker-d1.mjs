@@ -8,7 +8,7 @@ try{
  for(const p of ["migrations/0001_better_auth.sql","migrations/0002_identity_map.sql"]){let sql=(await readFile(p,"utf8")).replace(/^--.*$/gm,"");const statements=sql.split(";").map(s=>s.trim()).filter(Boolean);await db.batch(statements.map(s=>db.prepare(s)));}
  const meta=await mf.dispatchFetch(origin+"/.well-known/oauth-authorization-server/api/auth");
  assert.equal(meta.status,200,await meta.clone().text());assert.equal((await meta.json()).issuer,origin+"/api/auth");
- const no=await mf.dispatchFetch(origin+"/internal/verify");assert.equal(no.status,401);
+ const no=await mf.dispatchFetch(origin+"/internal/verify");assert.equal(no.status,404);
  const payload={name:"Fictional User",email:"fixture@example.invalid",password:"fictional-password-1234"};
  const api=(path,body)=>mf.dispatchFetch(origin+path,{method:"POST",headers:{origin,"content-type":"application/json","cf-connecting-ip":"192.0.2.1"},body:JSON.stringify(body)});
  let signup=await api("/api/auth/sign-up/email",payload);assert.equal(signup.status,200,await signup.clone().text());
@@ -19,7 +19,7 @@ try{
  await db.prepare('UPDATE "user" SET emailVerified=1 WHERE id=?').bind(row.id).run();
  login=await api("/api/auth/sign-in/email",{email:payload.email,password:payload.password});assert.equal(login.status,200,await login.clone().text());
  const cookie=login.headers.getSetCookie().map(x=>x.split(";")[0]).join("; ");
- const identity=await mf.dispatchFetch(origin+"/internal/verify",{headers:{cookie}});assert.equal(identity.status,200,await identity.clone().text());assert.equal((await identity.json()).sub,row.id);
- const disallowed=await mf.dispatchFetch(origin+"/internal/verify",{headers:{"x-awg-resource":"/mcp/journal",cookie}});assert.equal(disallowed.status,401);
- console.log("PASS: local Cloudflare D1 metadata, unverified denial, verified session, isolated cookie/OAuth identity");
+ const identity=await mf.dispatchFetch(origin+"/internal/verify",{headers:{cookie}});assert.equal(identity.status,404,await identity.clone().text());
+ const disallowed=await mf.dispatchFetch(origin+"/internal/verify",{headers:{"x-awg-resource":"/mcp/journal",cookie}});assert.equal(disallowed.status,404);
+ console.log("PASS: local Cloudflare D1 metadata, unverified denial, verified login, inaccessible internal entrypoint");
 }finally{await mf.dispose()}
