@@ -2,6 +2,7 @@
 //! No patient registration or health-data submission is enabled.
 use serde_json::{json, Value};
 
+mod assistant_client;
 mod auth;
 #[cfg(target_arch = "wasm32")]
 mod controls;
@@ -266,7 +267,10 @@ mod runtime {
         let actor = v["sub"].as_str().unwrap_or("");
         if !crate::auth::valid_mapped_actor(actor)
             || (oauth
-                && (v["client_id"] != "https://chatgpt.com/oauth/client.json"
+                && (!v["client_id"]
+                    .as_str()
+                    .and_then(crate::assistant_client::Assistant::from_client)
+                    .is_some_and(|a| a.available(env))
                     || !v["scope"]
                         .as_str()
                         .is_some_and(|s| s.split_whitespace().any(|x| x == "openid"))))
@@ -312,20 +316,42 @@ mod runtime {
         gate
     }
     // Consent status only; never read or decrypt journal payloads during OAuth setup.
-    async fn assistant_onboarding(env: &Env, actor: &str) -> Result<Value> {
+    async fn assistant_onboarding(
+        env: &Env,
+        actor: &str,
+        assistant: crate::assistant_client::Assistant,
+    ) -> Result<Value> {
+        if !assistant.available(env) {
+            return Ok(
+                json!({"mode":"personal","blocked":true,"ready":false,"provider":assistant.key(),"providerName":assistant.name()}),
+            );
+        }
+        if !assistant.supports_real() {
+            return Ok(
+                json!({"mode":"public-demo","blocked":false,"ready":true,"provider":assistant.key(),"providerName":assistant.name(),"collection":false,"sharing":false,"preferences":{"unitSystem":"imperial","timezone":"UTC","saved":false}}),
+            );
+        }
         let db = env.d1("AWG_DB")?;
         let ledger = env.d1("AWG_PRIVACY")?;
         let epoch = crate::privacy::ready(&db, &ledger).await?;
         let gate = personal_gate(env, actor);
         let mut status = if gate.mcp {
             let p = crate::personal::onboarding_state(&db, &ledger, actor, gate).await?;
-            json!({"mode":p["mode"],"blocked":p["blocked"]==true||p["deleted"]==true,"collection":p["collection"]==true,"sharing":p["assistant"]["read"]==true||p["assistant"]["write"]==true,"read":p["assistant"]["read"]==true,"write":p["assistant"]["write"]==true,"policyVersion":p["policyVersion"]})
+            let grant = &p["assistants"][assistant.key()];
+            json!({"mode":p["mode"],"blocked":p["blocked"]==true||p["deleted"]==true,"collection":p["collection"]==true,"sharing":grant["read"]==true||grant["write"]==true,"read":grant["read"]==true,"write":grant["write"]==true,"policyVersion":p["policyVersion"]})
         } else {
+            if assistant != crate::assistant_client::Assistant::ChatGpt {
+                return Ok(
+                    json!({"mode":"fictional","blocked":true,"ready":false,"provider":assistant.key(),"providerName":assistant.name()}),
+                );
+            }
             let p = crate::privacy::consent(&db, actor).await?;
             json!({"mode":"fictional","blocked":crate::privacy::deletion(&ledger,actor).await?.is_some(),"collection":p["collection"]=="accepted","sharing":p["sharing"]=="accepted","policyVersion":p["requiredVersion"]})
         };
         let h = crate::privacy::owner_hash(actor);
         let pref=crate::storage::q(&db,"SELECT unit_system AS unitSystem,timezone FROM account_display_preferences WHERE owner_hash=?1",&[&h])?.first::<Value>(None).await?;
+        status["provider"] = json!(assistant.key());
+        status["providerName"] = json!(assistant.name());
         status["preferences"] = pref
             .clone()
             .unwrap_or(json!({"unitSystem":"imperial","timezone":"UTC","saved":false}));
@@ -348,6 +374,7 @@ mod runtime {
             // A user may always decline a connection. Accept is conditional on
             // explicit, current collection/sharing and saved display choices.
             let is_consent = path == "/api/auth/oauth2/consent";
+            let mut client_id = None;
             if is_consent {
                 let mut copy = req.clone()?;
                 let Some(b) = crate::bounded_body(&mut copy, 16384).await? else {
@@ -369,6 +396,25 @@ mod runtime {
                 if v["accept"] != true {
                     return response(
                         "{\"error\":\"Expected explicit consent\"}",
+                        "application/json",
+                        400,
+                    );
+                }
+                if let Some(raw) = v["oauth_query"].as_str() {
+                    if let Ok(url) = worker::Url::parse(&format!("https://awg.dev/?{}", raw)) {
+                        let values: Vec<_> = url
+                            .query_pairs()
+                            .filter(|(k, _)| k == "client_id")
+                            .map(|(_, v)| v.into_owned())
+                            .collect();
+                        if values.len() == 1 {
+                            client_id = values.into_iter().next();
+                        }
+                    }
+                }
+                if client_id.is_none() {
+                    return response(
+                        "{\"error\":\"Missing OAuth client\"}",
                         "application/json",
                         400,
                     );
@@ -396,7 +442,34 @@ mod runtime {
             {
                 return rate_response();
             }
-            let status = assistant_onboarding(&env, actor).await?;
+            if !is_consent {
+                let values: Vec<_> = req
+                    .url()?
+                    .query_pairs()
+                    .filter(|(k, _)| k == "client_id")
+                    .map(|(_, v)| v.into_owned())
+                    .collect();
+                if values.len() > 1 {
+                    return response(
+                        "{\"error\":\"Invalid OAuth client\"}",
+                        "application/json",
+                        400,
+                    );
+                }
+                client_id = values.into_iter().next();
+            }
+            let Some(assistant) = crate::assistant_client::Assistant::from_client(
+                client_id
+                    .as_deref()
+                    .unwrap_or(crate::assistant_client::CHATGPT),
+            ) else {
+                return response(
+                    "{\"error\":\"Unsupported OAuth client\"}",
+                    "application/json",
+                    403,
+                );
+            };
+            let status = assistant_onboarding(&env, actor, assistant).await?;
             if is_consent {
                 if status["ready"] != true {
                     return response(
@@ -684,6 +757,26 @@ mod runtime {
                     None => Ok(Response::empty()?.with_status(202)),
                 };
             }
+            if identity
+                .as_ref()
+                .and_then(|v| v["client_id"].as_str())
+                .and_then(crate::assistant_client::Assistant::from_client)
+                .is_some_and(|a| !a.supports_real())
+            {
+                // Grok's consumer privacy policy asks users not to submit sensitive
+                // health information. OAuth can connect only the immutable fictional
+                // sample tools. Never consult journal tables or grants on this path.
+                return match demo_rpc(&input) {
+                    Some(mut v) => {
+                        if input["method"] == "initialize" && v.get("result").is_some() {
+                            v["result"]["serverInfo"]["name"] = json!("awg-fictional-demo");
+                            v["result"]["instructions"]=json!("Read-only fictional examples. This assistant must never receive real health information. No personal journal reads or writes.");
+                        }
+                        response(&v.to_string(), "application/json", 200)
+                    }
+                    None => Ok(Response::empty()?.with_status(202)),
+                };
+            }
             if let Some(identity) = identity {
                 let actor = identity["sub"].as_str().unwrap_or("");
                 if limited(
@@ -698,6 +791,18 @@ mod runtime {
                 let ledger = env.d1("AWG_PRIVACY")?;
                 let gate = personal_gate(&env, actor);
                 let personal_on = gate.mcp;
+                if !personal_on
+                    && identity["client_id"]
+                        .as_str()
+                        .and_then(crate::assistant_client::Assistant::from_client)
+                        == Some(crate::assistant_client::Assistant::Claude)
+                {
+                    return response(
+                        "{\"error\":\"Personal assistant access is paused\"}",
+                        "application/json",
+                        403,
+                    );
+                }
                 let personal_call = input["method"] == "tools/call"
                     && matches!(
                         input["params"]["name"].as_str(),
@@ -729,16 +834,21 @@ mod runtime {
                             && input["method"] == "initialize"
                             && v.get("result").is_some()
                         {
-                            if !gate.fixture { v["result"]["serverInfo"]["name"] = json!("awg-personal-journal"); }
+                            if !gate.fixture {
+                                v["result"]["serverInfo"]["name"] = json!("awg-personal-journal");
+                            }
                             v["result"]["instructions"] = json!(if gate.fixture {
                                 "All tools in this integration test use fictional records only. Never enter real health information. The personal integration fixture is isolated from the future personal journal."
                             } else {
-                                "Use these personal journal tools only for the consenting account owner, after separate ChatGPT approval. Log only the user’s own reported observations. Do not infer clinical facts."
+                                "Use these personal journal tools only for the consenting account owner, after separate assistant approval. Log only the user’s own reported observations. Do not infer clinical facts."
                             });
                         }
                         if personal_on
                             && input["method"] == "tools/list"
-                            && identity["client_id"] == "https://chatgpt.com/oauth/client.json"
+                            && identity["client_id"]
+                                .as_str()
+                                .and_then(crate::assistant_client::Assistant::from_client)
+                                .is_some_and(|a| a.available(&env))
                         {
                             if let Some(tools) = v["result"]["tools"].as_array_mut() {
                                 if gate.fixture {
@@ -751,7 +861,9 @@ mod runtime {
                     }
                     Ok(result)
                 } else if personal_on && !gate.fixture {
-                    Ok(Some(json!({"jsonrpc":"2.0","id":input["id"],"result":{"content":[{"type":"text","text":"The fictional test workspace is no longer part of the personal journal. Refresh your tools and use the personal journal tools. The public demo remains at https://awg.dev/mcp/demo."}],"isError":true}})))
+                    Ok(Some(
+                        json!({"jsonrpc":"2.0","id":input["id"],"result":{"content":[{"type":"text","text":"The fictional test workspace is no longer part of the personal journal. Refresh your tools and use the personal journal tools. The public demo remains at https://awg.dev/mcp/demo."}],"isError":true}}),
+                    ))
                 } else {
                     storage::private_mcp(&db, &ledger, &identity, &input).await
                 };
@@ -798,11 +910,13 @@ mod runtime {
                 public_page(include_str!("../web/pages/consumer-health-privacy.html"))
             }
             "/personal-privacy" => public_page(include_str!("../web/pages/personal-privacy.html")),
-            "/dashboard" | "/demo" | "/sign-in" | "/sign-up" | "/consent" | "/reset-password" => response(
-                include_str!("../web/dist/index.html"),
-                "text/html; charset=utf-8",
-                200,
-            ),
+            "/dashboard" | "/demo" | "/sign-in" | "/sign-up" | "/consent" | "/reset-password" => {
+                response(
+                    include_str!("../web/dist/index.html"),
+                    "text/html; charset=utf-8",
+                    200,
+                )
+            }
             "/assets/connect.js" => response(
                 include_str!("../web/pages/connect.js"),
                 "text/javascript; charset=utf-8",
@@ -823,10 +937,15 @@ mod runtime {
             }
             "/health/crypto" => {
                 if req.method() != Method::Get {
-                    return response(r#"{"error":"Method not allowed"}"#,"application/json",405);
+                    return response(r#"{"error":"Method not allowed"}"#, "application/json", 405);
                 }
                 let ok = crate::personal_crypto::readiness(&env).await.is_ok();
-                response(&json!({"status":if ok {"ok"}else{"unavailable"},"synthetic_only":true}).to_string(),"application/json",if ok {200}else{503})
+                response(
+                    &json!({"status":if ok {"ok"}else{"unavailable"},"synthetic_only":true})
+                        .to_string(),
+                    "application/json",
+                    if ok { 200 } else { 503 },
+                )
             }
             "/health" => {
                 let gate = personal_gate(&env, "");

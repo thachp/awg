@@ -3,7 +3,7 @@ import {test} from "node:test";
 import {DatabaseSync} from "node:sqlite";
 import {generateKeyPair, exportJWK, SignJWT} from "jose";
 import {getMigrations} from "better-auth/db/migration";
-import {makeAuth,pinnedClientMetadata,verifyBrowser,verifyOAuth,CHATGPT,CALLBACK} from "../src/auth.ts";
+import {makeAuth,pinnedClientMetadata,verifyBrowser,verifyOAuth,CHATGPT,CALLBACK,CLAUDE,CLAUDE_CONFIDENTIAL,CLAUDE_CALLBACK} from "../src/auth.ts";
 const origin="http://localhost:8787";
 const secret="local-fictitious-test-secret-32-bytes-only";
 const digest = async(s:string)=>Buffer.from(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(s))).toString("base64url");
@@ -11,10 +11,11 @@ test("verified email, live sessions, pinned signed client discovery, and MCP PKC
  const db=new DatabaseSync(":memory:");
  const {publicKey,privateKey}=await generateKeyPair("RS256");
  const jwk={...await exportJWK(publicKey),kid:"fixture-rsa",alg:"RS256",use:"sig"};
+ const claudePair=await generateKeyPair("ES256");const claudeJwk={...await exportJWK(claudePair.publicKey),kid:"fixture-ec",alg:"ES256",use:"sig"};
  const tokenUrl=origin+"/api/auth/oauth2/token";
  const assertion=()=>new SignJWT({}).setProtectedHeader({alg:"RS256",kid:jwk.kid}).setIssuer(CHATGPT).setSubject(CHATGPT).setAudience(tokenUrl).setIssuedAt().setExpirationTime("2m").setJti(crypto.randomUUID()).sign(privateKey);
  const deliveries: {email:string;kind:string;url:string}[]=[];
- const auth=makeAuth({origin,secret,database:db,clientJwks:{keys:[jwk]},deliver:async(email,kind,url)=>{deliveries.push({email,kind,url});}});
+ const auth=makeAuth({origin,secret,database:db,clientJwks:{keys:[jwk]},claudeJwks:{keys:[claudeJwk]},deliver:async(email,kind,url)=>{deliveries.push({email,kind,url});}});
  const migrations=await getMigrations(auth.options);
  assert.equal(migrations.unsafeChanges.length,0);
  await migrations.runMigrations();
@@ -78,5 +79,21 @@ test("verified email, live sessions, pinned signed client discovery, and MCP PKC
  assert.ok(newTokens.refresh_token&&newTokens.refresh_token!==tokens.refresh_token);
  assert.equal((await verifyOAuth(auth,newTokens.access_token,origin,"/mcp/journal"))?.sub,actor!.sub);
  assert.equal(await verifyOAuth(auth,newTokens.access_token,origin,"/mcp"),null);
+ for(const id of [CLAUDE,CLAUDE_CONFIDENTIAL]){
+ const requestQuery=new URLSearchParams({client_id:id,response_type:"code",redirect_uri:CLAUDE_CALLBACK,scope:"openid offline_access",resource:origin+"/mcp",code_challenge:await digest(verifier),code_challenge_method:"S256",state:"claude-fictional"});
+ const rejectRedirect=new URLSearchParams(requestQuery);rejectRedirect.set("redirect_uri","https://claude.ai/evil");
+ const rejected=await req("/api/auth/oauth2/authorize?"+rejectRedirect,undefined,cookie);assert.ok(!rejected.headers.get("location")?.startsWith("https://claude.ai/evil"));
+ const a=await req("/api/auth/oauth2/authorize?"+requestQuery,undefined,cookie);assert.ok(a.status>=300&&a.status<400,await a.clone().text());
+ const c=await req("/api/auth/oauth2/consent",{accept:true,oauth_query:new URL(a.headers.get("location")!,origin).search.slice(1)},cookie);assert.equal(c.status,200,await c.clone().text());
+ const cb=new URL((await c.json() as {url:string}).url);assert.equal(cb.origin,"https://claude.ai");assert.equal(cb.pathname,"/api/mcp/auth_callback");
+ const form={grant_type:"authorization_code",client_id:id,code:cb.searchParams.get("code")!,code_verifier:verifier,redirect_uri:CLAUDE_CALLBACK,resource:origin+"/mcp"};
+ const exchangeClaude=(extra:Record<string,string>)=>auth.handler(new Request(tokenUrl,{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({...form,...extra})}));
+ if(id===CLAUDE_CONFIDENTIAL)assert.notEqual((await exchangeClaude({})).status,200);
+ const credential=id===CLAUDE_CONFIDENTIAL?{client_assertion_type:"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",client_assertion:await new SignJWT({}).setProtectedHeader({alg:"ES256",kid:claudeJwk.kid}).setIssuer(id).setSubject(id).setAudience(tokenUrl).setIssuedAt().setExpirationTime("2m").setJti(crypto.randomUUID()).sign(claudePair.privateKey)}:{};
+ const response=await exchangeClaude(credential);assert.equal(response.status,200,await response.clone().text());
+ const result=await response.json() as {access_token:string;refresh_token:string};
+ assert.equal((await verifyOAuth(auth,result.access_token,origin,"/mcp"))?.client_id,id);
+ assert.equal(await verifyOAuth(auth,result.access_token,origin,"/mcp/journal-v2"),null);
+ }
  db.close();
 });
