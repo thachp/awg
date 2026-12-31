@@ -79,7 +79,9 @@ pub fn claims_after_signature_for_resource(
     if oauth
         && !matches!(
             resource,
-            "https://awg.dev/mcp" | "https://awg.dev/mcp/connection-check"
+            "https://awg.dev/mcp"
+                | "https://awg.dev/mcp/connection-check"
+                | "https://awg.dev/mcp/journal"
         )
     {
         return Err("invalid_audience");
@@ -237,6 +239,34 @@ mod tests {
             assert!(
                 claims_after_signature(&jwt(hdr(), c), false, 1000).is_err(),
                 "{k}"
+            );
+        }
+    }
+    #[test]
+    fn new_journal_resource_requires_its_own_audience() {
+        for (issued, wanted, expect) in [
+            (
+                "https://awg.dev/mcp/journal",
+                "https://awg.dev/mcp/journal",
+                true,
+            ),
+            ("https://awg.dev/mcp/journal", "https://awg.dev/mcp", false),
+            ("https://awg.dev/mcp", "https://awg.dev/mcp/journal", false),
+            (
+                "https://awg.dev/mcp/connection-check",
+                "https://awg.dev/mcp/journal",
+                false,
+            ),
+            (
+                "https://awg.dev/mcp/journal",
+                "https://awg.dev/mcp/connection-check",
+                false,
+            ),
+        ] {
+            let c = json!({"iss":ISSUER,"sub":"user_test","aud":issued,"exp":1050,"client_id":"client","scope":"openid"});
+            assert_eq!(
+                claims_after_signature_for_resource(&jwt(hdr(), c), true, 1000, wanted).is_ok(),
+                expect
             );
         }
     }

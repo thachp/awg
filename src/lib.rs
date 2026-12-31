@@ -258,10 +258,10 @@ mod runtime {
             return Ok("invalid_signature");
         }
         let now = (worker::js_sys::Date::now() / 1000.0) as u64;
-        let resource = if oauth && req.path() == "/mcp/connection-check" {
-            "https://awg.dev/mcp/connection-check"
-        } else {
-            "https://awg.dev/mcp"
+        let resource = match req.path().as_str() {
+            "/mcp/connection-check" if oauth => "https://awg.dev/mcp/connection-check",
+            "/mcp/journal" if oauth => "https://awg.dev/mcp/journal",
+            _ => "https://awg.dev/mcp",
         };
         let claims =
             match crate::auth::claims_after_signature_for_resource(token, oauth, now, resource) {
@@ -313,6 +313,7 @@ mod runtime {
                 | "/mcp"
                 | "/mcp/demo"
                 | "/mcp/connection-check"
+                | "/mcp/journal"
         ) {
             // Coarse pre-auth flood budget, route-isolated so the public demo cannot throttle private access.
             let ip = req
@@ -356,6 +357,12 @@ mod runtime {
                     503,
                 ),
             };
+        }
+        if path == "/.well-known/oauth-protected-resource/mcp/journal" {
+            if req.method() != Method::Get && req.method() != Method::Head {
+                return response("Method not allowed", "text/plain", 405);
+            }
+            return response(&json!({"resource":"https://awg.dev/mcp/journal","authorization_servers":[CLERK_ISSUER],"scopes_supported":["openid"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
         }
         if path == "/.well-known/oauth-protected-resource/mcp/connection-check" {
             if req.method() != Method::Get && req.method() != Method::Head {
@@ -435,7 +442,11 @@ mod runtime {
                 }
             }
         }
-        if path == "/mcp" || path == "/mcp/demo" || path == "/mcp/connection-check" {
+        if path == "/mcp"
+            || path == "/mcp/demo"
+            || path == "/mcp/connection-check"
+            || path == "/mcp/journal"
+        {
             if req
                 .headers()
                 .get("Origin")?
@@ -444,7 +455,7 @@ mod runtime {
                 return response("{\"error\":\"Origin rejected\"}", "application/json", 403);
             }
             let mut identity = None;
-            if path == "/mcp" || path == "/mcp/connection-check" {
+            if path == "/mcp" || path == "/mcp/connection-check" || path == "/mcp/journal" {
                 match verified_session(&req, true, &mut identity).await {
                     Ok("verified") => {}
                     Ok(_) => {
@@ -455,6 +466,8 @@ mod runtime {
                         )?;
                         let challenge = if path == "/mcp/connection-check" {
                             r#"Bearer resource_metadata="https://awg.dev/.well-known/oauth-protected-resource/mcp/connection-check", scope="openid""#
+                        } else if path == "/mcp/journal" {
+                            r#"Bearer resource_metadata="https://awg.dev/.well-known/oauth-protected-resource/mcp/journal", scope="openid""#
                         } else {
                             r#"Bearer resource_metadata="https://awg.dev/.well-known/oauth-protected-resource/mcp", scope="openid""#
                         };
