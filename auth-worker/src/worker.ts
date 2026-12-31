@@ -28,6 +28,7 @@ export default {
    try{
      const url=new URL(request.url); const auth=authFor(env);
      if(url.origin!==env.AUTH_ORIGIN) return json({error:"Invalid host"},400);
+     if (["/api/auth/passkey/generate-register-options","/api/auth/passkey/verify-registration"].includes(url.pathname) && !await verifyBrowser(auth,request.headers)) return json({error:"Verified account required"},401);
      if(url.pathname.startsWith("/api/auth/")||url.pathname==="/.well-known/oauth-authorization-server/api/auth") return auth.handler(request);
      return json({error:"Not found"},404);
    } catch {return json({error:"Identity service unavailable"},503);}

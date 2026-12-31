@@ -1,6 +1,6 @@
 # Personal journal envelope encryption
 
-Status: local implementation candidate; not deployed, no production key created and no real-data flag enabled.
+Status: deployed with a generated encrypted Worker key ring and both real-data flags off. The hosted disposable fictional read/write/retry, ciphertext, revocation, and deletion checks passed. Independent recovery/escrow, provider backup expiry, and public real-data activation remain outstanding.
 
 ## Boundary
 

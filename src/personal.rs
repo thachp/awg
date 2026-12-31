@@ -60,6 +60,36 @@ async fn state(db: &D1Database, ledger: &D1Database, h: &str) -> Result<Value> {
         json!({"enabled":true,"collection":accepted,"hasJournal":j.is_some(),"policyVersion":VERSION,"assistant":{"read":accepted&&grants["can_read"]==1,"write":accepted&&grants["can_write"]==1,"provider":"ChatGPT"}}),
     )
 }
+/// Consent-only setup status; never reads, decrypts or returns journal records.
+pub async fn onboarding_state(
+    db: &D1Database,
+    ledger: &D1Database,
+    actor: &str,
+    gate: crate::personal_gate::PersonalGate,
+) -> Result<Value> {
+    let gate = if gate.fixture {
+        gate.preserve_real_rights(&state(db, ledger, &privacy::owner_hash(actor)).await?)
+    } else {
+        gate
+    };
+    if !gate.mcp {
+        return Ok(json!({"blocked":true}));
+    }
+    let mut v = gate.decorate(
+        state(
+            db,
+            ledger,
+            &privacy::owner_hash(&actor_scope(actor, gate.fixture)),
+        )
+        .await?,
+    );
+    v["mode"] = json!(if gate.fixture {
+        "personal-fixture"
+    } else {
+        "personal"
+    });
+    Ok(v)
+}
 fn rpc(id: &Value, v: Value) -> Option<Value> {
     Some(
         json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":v.to_string()}],"isError":v.get("error").is_some()}}),

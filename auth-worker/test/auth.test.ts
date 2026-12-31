@@ -29,6 +29,10 @@ test("verified email, live sessions, locked public-client discovery, and MCP PKC
  const actor=await verifyBrowser(auth,new Headers({cookie}));
  assert.match(actor?.sub??"",/^ba_[a-f0-9]{32}$/);
  assert.equal(await verifyBrowser(auth,new Headers({cookie:"better-auth.session_token=invalid"})),null);
+ const unregistered=await req("/api/auth/passkey/generate-register-options");assert.notEqual(unregistered.status,200);
+ const enrollment=await req("/api/auth/passkey/generate-register-options",undefined,cookie);assert.equal(enrollment.status,200,await enrollment.clone().text());
+ const options=await enrollment.json() as {rp:{id:string};authenticatorSelection:{userVerification:string;residentKey:string}};
+ assert.equal(options.rp.id,"localhost");assert.equal(options.authenticatorSelection.userVerification,"required");assert.equal(options.authenticatorSelection.residentKey,"required");
  const metadata=await req("/.well-known/oauth-authorization-server/api/auth");
  assert.equal(metadata.status,200,await metadata.clone().text());
  const m=await metadata.json() as Record<string,unknown>;

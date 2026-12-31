@@ -1,12 +1,13 @@
 import { betterAuth, type BetterAuthOptions } from "better-auth";
 import { jwt } from "better-auth/plugins";
+import { passkey } from "@better-auth/passkey";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { cimd } from "@better-auth/cimd";
 import { createLocalJWKSet, jwtVerify } from "jose";
 
 export const CHATGPT = "https://chatgpt.com/oauth/client.json";
 export const CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect";
-export const MCP_PATHS = ["/mcp", "/mcp/journal", "/mcp/connection-check"] as const;
+export const MCP_PATHS = ["/mcp", "/mcp/journal", "/mcp/journal-v2", "/mcp/connection-check"] as const;
 export type AuthConfig = {
   origin: string; secret: string; database: NonNullable<BetterAuthOptions["database"]>;
   google?: {clientId: string;clientSecret: string};
@@ -41,7 +42,7 @@ export function makeAuth(c: AuthConfig) {
       ipAddress: {ipAddressHeaders: ["cf-connecting-ip"]},
       database: {generateId: ({model}) => (model === "user" ? "ba_" : "") + crypto.randomUUID().replaceAll("-", "")}
     },
-    account: {accountLinking: {enabled: false}},
+    account: {accountLinking: {enabled: false}, encryptOAuthTokens: true},
     session: {expiresIn: 60*60*24*7, updateAge: 60*60*24, cookieCache: {enabled: false}},
     rateLimit: {enabled: true, storage: "database", window: 60, max: 30},
     emailAndPassword: {enabled: true, requireEmailVerification: true, minPasswordLength: 12, maxPasswordLength: 128,
@@ -50,6 +51,7 @@ export function makeAuth(c: AuthConfig) {
       sendVerificationEmail: async ({user,url}) => c.deliver(user.email,"verify",url)},
     socialProviders: c.google ? {google: c.google} : {},
     plugins: [
+      passkey({rpID:new URL(c.origin).hostname,rpName:"A Wellness Guide",origin:c.origin,registration:{requireSession:true},authenticatorSelection:{residentKey:"required",userVerification:"required"}}),
       jwt({jwks: {keyPairConfig: {alg: "RS256", modulusLength: 2048}}, jwt:{issuer}, disableSettingJwtHeader:true}),
       oauthProvider({loginPage:"/sign-in", consentPage:"/consent",
         scopes:["openid","offline_access"], resources,

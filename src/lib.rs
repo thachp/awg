@@ -311,10 +311,104 @@ mod runtime {
         }
         gate
     }
+    // Consent status only; never read or decrypt journal payloads during OAuth setup.
+    async fn assistant_onboarding(env: &Env, actor: &str) -> Result<Value> {
+        let db = env.d1("AWG_DB")?;
+        let ledger = env.d1("AWG_PRIVACY")?;
+        let epoch = crate::privacy::ready(&db, &ledger).await?;
+        let gate = personal_gate(env, actor);
+        let mut status = if gate.mcp {
+            let p = crate::personal::onboarding_state(&db, &ledger, actor, gate).await?;
+            json!({"mode":p["mode"],"blocked":p["blocked"]==true||p["deleted"]==true,"collection":p["collection"]==true,"sharing":p["assistant"]["read"]==true||p["assistant"]["write"]==true,"read":p["assistant"]["read"]==true,"write":p["assistant"]["write"]==true,"policyVersion":p["policyVersion"]})
+        } else {
+            let p = crate::privacy::consent(&db, actor).await?;
+            json!({"mode":"fictional","blocked":crate::privacy::deletion(&ledger,actor).await?.is_some(),"collection":p["collection"]=="accepted","sharing":p["sharing"]=="accepted","policyVersion":p["requiredVersion"]})
+        };
+        let h = crate::privacy::owner_hash(actor);
+        let pref=crate::storage::q(&db,"SELECT unit_system AS unitSystem,timezone FROM account_display_preferences WHERE owner_hash=?1",&[&h])?.first::<Value>(None).await?;
+        status["preferences"] = pref
+            .clone()
+            .unwrap_or(json!({"unitSystem":"imperial","timezone":"UTC","saved":false}));
+        status["ready"] = json!(
+            status["blocked"] == false
+                && status["collection"] == true
+                && status["sharing"] == true
+                && pref.is_some()
+        );
+        crate::privacy::unchanged(&db, &ledger, epoch).await?;
+        Ok(status)
+    }
     #[event(fetch)]
     pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         let path = req.path();
         let issuer = AUTH_ISSUER;
+        if path == "/api/assistant-onboarding"
+            || path == "/api/auth/oauth2/consent" && req.method() == Method::Post
+        {
+            // A user may always decline a connection. Accept is conditional on
+            // explicit, current collection/sharing and saved display choices.
+            let is_consent = path == "/api/auth/oauth2/consent";
+            if is_consent {
+                let mut copy = req.clone()?;
+                let Some(b) = crate::bounded_body(&mut copy, 16384).await? else {
+                    return response("{\"error\":\"Request too large\"}", "application/json", 413);
+                };
+                let v: Value = match serde_json::from_slice(&b) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return response(
+                            "{\"error\":\"Expected JSON consent\"}",
+                            "application/json",
+                            400,
+                        )
+                    }
+                };
+                if v["accept"] == false {
+                    return env.service("AWG_AUTH")?.fetch_request(req).await;
+                }
+                if v["accept"] != true {
+                    return response(
+                        "{\"error\":\"Expected explicit consent\"}",
+                        "application/json",
+                        400,
+                    );
+                }
+            } else if req.method() != Method::Get {
+                return response(
+                    "{\"error\":\"Method not allowed\"}",
+                    "application/json",
+                    405,
+                );
+            }
+            let mut identity = None;
+            if verified_session(&req, &env, false, &mut identity).await? != "verified" {
+                return response("{\"error\":\"Sign in required\"}", "application/json", 401);
+            }
+            let actor = identity
+                .as_ref()
+                .and_then(|v| v["sub"].as_str())
+                .ok_or_else(|| Error::RustError("Missing identity".into()))?;
+            if limited(
+                &env,
+                format!("onboarding:{}", crate::privacy::owner_hash(actor)),
+            )
+            .await?
+            {
+                return rate_response();
+            }
+            let status = assistant_onboarding(&env, actor).await?;
+            if is_consent {
+                if status["ready"] != true {
+                    return response(
+                        "{\"error\":\"Review privacy choices and display preferences first\"}",
+                        "application/json",
+                        403,
+                    );
+                }
+                return env.service("AWG_AUTH")?.fetch_request(req).await;
+            }
+            return response(&status.to_string(), "application/json", 200);
+        }
         if path.starts_with("/api/auth/")
             || path == "/.well-known/oauth-authorization-server/api/auth"
         {
@@ -331,6 +425,7 @@ mod runtime {
                 | "/mcp/demo"
                 | "/mcp/connection-check"
                 | "/mcp/journal"
+                | "/mcp/journal-v2"
         ) {
             // Coarse pre-auth flood budget, route-isolated so the public demo cannot throttle private access.
             let ip = req
@@ -375,11 +470,13 @@ mod runtime {
                 ),
             };
         }
-        if path == "/.well-known/oauth-protected-resource/mcp/journal" {
+        if path == "/.well-known/oauth-protected-resource/mcp/journal"
+            || path == "/.well-known/oauth-protected-resource/mcp/journal-v2"
+        {
             if req.method() != Method::Get && req.method() != Method::Head {
                 return response("Method not allowed", "text/plain", 405);
             }
-            return response(&json!({"resource":"https://awg.dev/mcp/journal","authorization_servers":[issuer],"scopes_supported":["openid"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
+            return response(&json!({"resource":if path.ends_with("-v2") {"https://awg.dev/mcp/journal-v2"} else {"https://awg.dev/mcp/journal"},"authorization_servers":[issuer],"scopes_supported":["openid"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
         }
         if path == "/.well-known/oauth-protected-resource/mcp/connection-check" {
             if req.method() != Method::Get && req.method() != Method::Head {
@@ -494,6 +591,7 @@ mod runtime {
             || path == "/mcp/demo"
             || path == "/mcp/connection-check"
             || path == "/mcp/journal"
+            || path == "/mcp/journal-v2"
         {
             if req
                 .headers()
@@ -503,7 +601,11 @@ mod runtime {
                 return response("{\"error\":\"Origin rejected\"}", "application/json", 403);
             }
             let mut identity = None;
-            if path == "/mcp" || path == "/mcp/connection-check" || path == "/mcp/journal" {
+            if path == "/mcp"
+                || path == "/mcp/connection-check"
+                || path == "/mcp/journal"
+                || path == "/mcp/journal-v2"
+            {
                 match verified_session(&req, &env, true, &mut identity).await {
                     Ok("verified") => {}
                     Ok(_) => {
@@ -514,6 +616,8 @@ mod runtime {
                         )?;
                         let challenge = if path == "/mcp/connection-check" {
                             r#"Bearer resource_metadata="https://awg.dev/.well-known/oauth-protected-resource/mcp/connection-check", scope="openid""#
+                        } else if path == "/mcp/journal-v2" {
+                            r#"Bearer resource_metadata="https://awg.dev/.well-known/oauth-protected-resource/mcp/journal-v2", scope="openid""#
                         } else if path == "/mcp/journal" {
                             r#"Bearer resource_metadata="https://awg.dev/.well-known/oauth-protected-resource/mcp/journal", scope="openid""#
                         } else {

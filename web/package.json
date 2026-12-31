@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@better-auth/oauth-provider": "1.7.32",
+    "@better-auth/passkey": "1.7.32",
     "better-auth": "1.7.32",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
