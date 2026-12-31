@@ -7,7 +7,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use worker::{d1::D1Database, Result};
 const READ:&str="EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_read=1 AND revoked_at IS NULL) AND (?3='' OR EXISTS(SELECT 1 FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND client_id=?3 AND can_read=1 AND approved_at IS NOT NULL AND revoked_at IS NULL))";
-const WRITE:&str="EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_record=1 AND revoked_at IS NULL) AND (?3='' OR EXISTS(SELECT 1 FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND client_id=?3 AND can_record=1 AND approved_at IS NOT NULL AND revoked_at IS NULL))";
+const EXPORT:&str="EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_read=1 AND revoked_at IS NULL) AND (?3='' OR EXISTS(SELECT 1 FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND client_id=?3 AND can_read=1 AND can_export=1 AND approved_at IS NOT NULL AND revoked_at IS NULL))";
+const WRITE:&str="EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_record=1 AND revoked_at IS NULL) AND (?3='' OR EXISTS(SELECT 1 FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND client_id=?3 AND can_record=1 AND can_revise=1 AND approved_at IS NOT NULL AND revoked_at IS NULL))";
 fn error(msg: &str) -> Value {
     json!({"error":msg})
 }
@@ -171,9 +172,9 @@ pub async fn export(db: &D1Database, actor: &str, p: &str, client: Option<&str>)
     let c = client.unwrap_or("");
     let src = if client.is_some() { "mcp" } else { "web" };
     let results=db.batch(vec![
- q(db,&format!("SELECT 1 AS permitted WHERE {READ}"),&[actor,p,c])?,
- q(db,&format!("SELECT resource_json,resource_id,version,resource_type,effective_at,operation,recorded_at FROM resource_versions WHERE patient_id=?2 AND {READ} ORDER BY resource_id,version LIMIT 1001"),&[actor,p,c])?,
- q(db,&format!("INSERT INTO record_control_events(patient_id,actor_subject,operation,source,outcome) SELECT ?2,?1,'export',?4,'success' WHERE {READ}"),&[actor,p,c,src])?
+ q(db,&format!("SELECT 1 AS permitted WHERE {EXPORT}"),&[actor,p,c])?,
+ q(db,&format!("SELECT resource_json,resource_id,version,resource_type,effective_at,operation,recorded_at FROM resource_versions WHERE patient_id=?2 AND {EXPORT} ORDER BY resource_id,version LIMIT 1001"),&[actor,p,c])?,
+ q(db,&format!("INSERT INTO record_control_events(patient_id,actor_subject,operation,source,outcome) SELECT ?2,?1,'export',?4,'success' WHERE {EXPORT}"),&[actor,p,c,src])?
  ]).await?;
     if results[0].results::<Value>()?.is_empty() {
         return Ok(error("Access denied"));

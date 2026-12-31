@@ -6,7 +6,7 @@ See [the product specification](docs/PRODUCT.md).
 
 ## Development preview
 
-AWG runs as a Rust WebAssembly Worker with a React/TypeScript frontend. **Fictional samples only.** The public demo is read-only; signed-in development accounts can create an isolated fictional workspace, add fixed samples, and review audit activity. Real health records, actual text/file imports, caregivers, and sharing are disabled until security, privacy, hosting and legal readiness is established. This is not a HIPAA-compliance claim.
+AWG runs as a Rust WebAssembly Worker with a React/TypeScript frontend. **Fictional samples only.** The public demo is read-only; signed-in development accounts can create an isolated fictional workspace, add fixed samples, and review audit activity. Real health records, actual text/file imports, real-patient caregivers, and external report sharing are disabled until security, privacy, hosting and legal readiness is established. This is not a HIPAA-compliance claim.
 
 - Public dashboard: /dashboard
 - Public MCP demo: POST /mcp/demo (no authentication)
@@ -28,3 +28,7 @@ The fictional tracker dashboard supports account-specific visible tracker prefer
 Data-control pilot: correct or void a fictional record using optimistic version checks and immutable revisions. Private exports provide an active FHIR Bundle, CSV of every version, and a JSON history. Owner-bound, 24-hour one-time test invitation codes must be accepted by the specified signed-in test account; caregiver access is read-only on the web, revocable, and not available through MCP. No invitation email or external report is sent.
 
 Recovery: use the offline [selective recovery procedure](docs/RECOVERY.md) and `python3 tests/recovery_test.py` with fictional snapshots. Never rewind a serving database or import historical access grants. Production remains gated pending independent authorization/deletion continuity and privacy review.
+
+Privacy operations: the fictional pilot has an independent AWG_PRIVACY D1 binding initialized from ledger_migrations/, with privacy_epoch in the separate patient store. Never rewind the authority with a patient snapshot. See [privacy and deletion operations](docs/PRIVACY-OPERATIONS.md). Run `python3 tests/privacy_test.py`, `python3 tests/purge_test.py` and `python3 tests/recovery_test.py` before recovery changes.
+
+The fictional assistant approval screen separates read, log, import, correction/void and export permissions. New approvals default to read/log only; advanced capabilities require explicit toggles. Authorization generations and permission audit events protect against restoration of stale consent. The runtime uses platform Web Crypto RS256 with strict token claims validation, plus approximate per-edge and account rate budgets (not strict global quotas).

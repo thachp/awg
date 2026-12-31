@@ -7,7 +7,9 @@ class RecoveryTest(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.cur,self.old,self.out=[Path(self.tmp.name)/x for x in ('current.db','old.db','candidate.db')]
+        self.cur,self.old,self.out,self.ledger=[Path(self.tmp.name)/x for x in ('current.db','old.db','candidate.db','authority.db')]
+        with sqlite3.connect(self.ledger) as db:
+            for m in sorted((Path(__file__).parents[1]/'ledger_migrations').glob('*.sql')):db.executescript(m.read_text())
         with sqlite3.connect(self.old) as db:
             for m in sorted((Path(__file__).parents[1]/'migrations').glob('*.sql')):db.executescript(m.read_text())
             db.execute("INSERT INTO patients(id,owner_subject) VALUES ('p','user_owner')")
@@ -27,7 +29,7 @@ class RecoveryTest(unittest.TestCase):
             db.execute("DELETE FROM resource_versions")
             db.execute("CREATE TRIGGER resource_no_delete BEFORE DELETE ON resource_versions BEGIN SELECT RAISE(ABORT,'resource versions are immutable'); END")
     def test_recover_preserves_current_grants(self):
-        self.assertEqual(recover(self.cur,self.old,self.out,[('p','r')])['versions'],1)
+        self.assertEqual(recover(self.cur,self.old,self.out,[('p','r')],self.ledger)['versions'],1)
         with sqlite3.connect(self.out) as db:
             self.assertEqual(db.execute("SELECT revoked_at FROM patient_grants WHERE role='caregiver'").fetchone(),('now',))
             self.assertEqual(db.execute("SELECT revoked_at,can_read,can_record FROM agent_grants").fetchone(),('now',0,0))
@@ -38,19 +40,27 @@ class RecoveryTest(unittest.TestCase):
         with sqlite3.connect(self.cur) as db:self.assertEqual(db.execute("SELECT count(*) FROM resource_versions").fetchone(),(0,))
     def test_refuse_voided(self):
         with sqlite3.connect(self.cur) as db:db.execute("INSERT INTO record_control_events(patient_id,actor_subject,resource_id,operation,source,outcome) VALUES ('p','user_owner','r','void','web','success')")
-        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[('p','r')])
+        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[('p','r')],self.ledger)
         self.assertFalse(self.out.exists())
     def test_refuse_stale(self):
         with sqlite3.connect(self.cur) as db:db.execute("INSERT INTO record_control_events(patient_id,actor_subject,resource_id,operation,source,outcome) VALUES ('p','user_owner','r','correct','web','success')")
-        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[('p','r')])
+        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[('p','r')],self.ledger)
     def test_refuse_revoked_owner(self):
         with sqlite3.connect(self.cur) as db:db.execute("UPDATE patient_grants SET revoked_at='now' WHERE role='owner'")
-        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[('p','r')])
+        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[('p','r')],self.ledger)
     def test_refuse_existing(self):
         with sqlite3.connect(self.old) as src,sqlite3.connect(self.cur) as dst:src.backup(dst)
-        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[('p','r')])
+        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[('p','r')],self.ledger)
     def test_refuse_unapproved(self):
-        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[])
+        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[],self.ledger)
     def test_refuse_wrong_patient(self):
-        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[('wrong','r')])
+        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[('wrong','r')],self.ledger)
+    def test_reject_stale_authority(self):
+        with sqlite3.connect(self.ledger) as db:db.execute("UPDATE authority SET epoch=1")
+        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[('p','r')],self.ledger)
+    def test_reject_deleted(self):
+        with sqlite3.connect(self.ledger) as db:
+            db.execute("INSERT INTO authority_events(epoch,action,owner_hash) VALUES (0,'request_deletion','opaque')")
+            db.execute("INSERT INTO deletion_requests(owner_hash,patient_id,epoch) VALUES ('opaque','p',0)")
+        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[('p','r')],self.ledger)
 if __name__=='__main__': unittest.main()

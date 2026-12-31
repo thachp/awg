@@ -1,4 +1,5 @@
 """Offline, fail-closed selective AWG recovery. Never rewinds a serving D1 database."""
+from contextlib import closing
 import argparse
 import hashlib
 import json
@@ -13,14 +14,15 @@ COL = ",".join(COLS)
 def open_read(path):
     return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
 
-def recover(current, backup, output, approved):
+def recover(current, backup, output, approved, authority):
     """Copy CURRENT only; recover explicitly allowed histories proven by its audit."""
     current, backup, output = map(lambda p: Path(p).resolve(), (current, backup, output))
-    if len({current, backup, output}) != 3 or output.exists() or not approved:
+    authority=Path(authority).resolve()
+    if len({current, backup, output, authority}) != 4 or output.exists() or not approved:
         raise ValueError("Distinct files, new output and explicit approved record IDs required")
     if not current.is_file() or not backup.is_file():
         raise ValueError("Both snapshots must exist")
-    with open_read(current) as cur, open_read(backup) as old:
+    with closing(open_read(current)) as cur, closing(open_read(backup)) as old, closing(open_read(authority)) as ledger:
         for db in (cur, old):
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
@@ -28,6 +30,11 @@ def recover(current, backup, output, approved):
                 raise ValueError("Snapshot corrupt")
             if db.execute("SELECT count(*) FROM patients WHERE mode!='synthetic'").fetchone()[0]:
                 raise ValueError("Fictional data only")
+        ledger.execute("PRAGMA query_only=ON")
+        ledger.execute("BEGIN")
+        a=ledger.execute("SELECT epoch FROM authority WHERE singleton=1 AND pending=0").fetchone()
+        if not a or a!=cur.execute("SELECT epoch FROM privacy_epoch WHERE singleton=1").fetchone():
+            raise ValueError("Current independent authority is missing, pending or stale")
         rows = []
         for patient, record in sorted(set(approved)):
             # Never recover deleted workspaces or older ownership.
@@ -38,6 +45,8 @@ def recover(current, backup, output, approved):
             old_owner = old.execute("SELECT owner_subject FROM patients WHERE id=? AND mode='synthetic'", (patient,)).fetchone()
             if not current_owner or current_owner != old_owner:
                 raise ValueError("Current active ownership not established")
+            if ledger.execute("SELECT 1 FROM deletion_requests WHERE patient_id=?", (patient,)).fetchone():
+                raise ValueError("Workspace deletion requested; recovery prohibited")
             params = (patient, record)
             if cur.execute("SELECT 1 FROM resource_versions WHERE patient_id=? AND resource_id=?", params).fetchone():
                 raise ValueError("Current record/history exists; never overwrite or append old history")
@@ -62,7 +71,7 @@ def recover(current, backup, output, approved):
         # Rebuild candidate from current snapshot. Backup is read-only and never supplies grants.
         fd=os.open(output,os.O_CREAT|os.O_EXCL|os.O_RDWR,0o600);os.close(fd)
         try:
-            with sqlite3.connect(output) as dst:
+            with closing(sqlite3.connect(output)) as dst:
                 cur.backup(dst)
                 dst.execute("PRAGMA foreign_keys=ON")
                 dst.execute("BEGIN IMMEDIATE")
@@ -87,8 +96,8 @@ def recover(current, backup, output, approved):
 
 if __name__ == "__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("current");p.add_argument("backup");p.add_argument("output")
+    p.add_argument("current");p.add_argument("backup");p.add_argument("output");p.add_argument("--authority",required=True)
     p.add_argument("--fictional-only",required=True,action="store_true")
     p.add_argument("--approved",required=True,action="append",nargs=2,metavar=("PATIENT","RECORD"))
     a=p.parse_args()
-    print(json.dumps(recover(a.current,a.backup,a.output,[tuple(x) for x in a.approved])))
+    print(json.dumps(recover(a.current,a.backup,a.output,[tuple(x) for x in a.approved],a.authority)))

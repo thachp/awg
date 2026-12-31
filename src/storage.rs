@@ -139,6 +139,7 @@ async fn workspace(db: &D1Database, actor: &str) -> Result<Value> {
     let streams=[
       "SELECT at,source,operation,outcome FROM audit_events",
       "SELECT at,source,'record.'||operation AS operation,outcome FROM record_control_events",
+      "SELECT at,'web' AS source,'assistant.permission' AS operation,'success' AS outcome FROM agent_scope_events",
       "SELECT at,'web' AS source,'caregiver.'||operation AS operation,outcome FROM caregiver_events",
       "SELECT at,source,'import.'||operation AS operation,outcome FROM import_events",
       "SELECT at,'web' AS source,'import.auto_setting' AS operation,'success' AS outcome FROM import_setting_events",
@@ -155,7 +156,7 @@ async fn workspace(db: &D1Database, actor: &str) -> Result<Value> {
     }
     audit.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
     audit.truncate(30);
-    let clients=q(db,"SELECT client_id,can_read,can_record,approved_at,revoked_at FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL)",&[actor,&p])?.all().await?.results::<Value>()?;
+    let clients=q(db,"SELECT client_id,can_read,can_record,can_export,can_revise,can_import,approved_at,revoked_at FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL)",&[actor,&p])?.all().await?.results::<Value>()?;
     let mut imports=q(db,"SELECT batch_id,status,requester_client_id,inserted_count,created_at,approval_mode,variant FROM import_batches WHERE patient_id=?2 AND actor_subject=?1 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL) ORDER BY created_at DESC LIMIT 20",&[actor,&p])?.all().await?.results::<Value>()?;
     let known = r["records"].as_array().cloned().unwrap_or_default();
     let ids=q(db,"SELECT resource_id FROM resource_versions WHERE patient_id=?2 AND (resource_id LIKE 'fixture-history-v1-%' OR resource_id LIKE 'fixture-messy-v1-%') AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND revoked_at IS NULL)",&[actor,&p])?.all().await?.results::<Value>()?;
@@ -179,9 +180,21 @@ async fn workspace(db: &D1Database, actor: &str) -> Result<Value> {
         json!({"profile":true,"synthetic":true,"records":r["records"],"audit":audit,"clients":clients,"imports":imports,"autoImport":auto_import,"report":report,"trackerPreferences":preferences,"accountRef":actor,"shared":shared,"caregivers":caregivers,"voided":voided}),
     )
 }
-pub async fn web(req: &mut Request, db: &D1Database, actor: &str) -> Result<(u16, Value)> {
+pub async fn web(
+    req: &mut Request,
+    db: &D1Database,
+    ledger: &D1Database,
+    actor: &str,
+) -> Result<(u16, Value)> {
+    let epoch = crate::privacy::ready(db, ledger).await?;
+    if let Some(status) = crate::privacy::deletion(ledger, actor).await? {
+        crate::privacy::unchanged(db, ledger, epoch).await?;
+        return Ok((200, status));
+    }
     if req.method() == Method::Get {
-        return Ok((200, workspace(db, actor).await?));
+        let result = workspace(db, actor).await?;
+        crate::privacy::unchanged(db, ledger, epoch).await?;
+        return Ok((200, result));
     }
     if req.method() != Method::Post {
         return Ok((405, json!({"error":"Method not allowed"})));
@@ -207,6 +220,46 @@ pub async fn web(req: &mut Request, db: &D1Database, actor: &str) -> Result<(u16
     let Ok(v) = serde_json::from_slice::<Value>(&body) else {
         return Ok((400, json!({"error":"Invalid JSON"})));
     };
+    let action = v["action"].as_str().unwrap_or("");
+    // Reads have a before/after fence; permission and consent mutations advance it.
+    let changes_authority = matches!(
+        action,
+        "create_profile"
+            | "accept_caregiver_invite"
+            | "create_caregiver_invite"
+            | "revoke_caregiver"
+            | "approve_client"
+            | "revoke_client"
+            | "set_auto_import"
+            | "approve_import"
+            | "reject_import"
+            | "request_deletion"
+            | "set_client_permission"
+    );
+    if changes_authority {
+        let next = crate::privacy::begin(ledger, epoch, actor, action).await?;
+        let result = if action == "request_deletion" {
+            if v.as_object().is_some_and(|o| o.len() == 2)
+                && v["confirm"] == "DELETE TEST WORKSPACE"
+            {
+                crate::privacy::request_deletion(db, ledger, actor, next).await?
+            } else {
+                (
+                    400,
+                    json!({"error":"Explicit deletion confirmation required"}),
+                )
+            }
+        } else {
+            web_action(db, actor, &v).await?
+        };
+        crate::privacy::finish(db, ledger, next).await?;
+        return Ok(result);
+    }
+    let result = web_action(db, actor, &v).await?;
+    crate::privacy::unchanged(db, ledger, epoch).await?;
+    Ok(result)
+}
+async fn web_action(db: &D1Database, actor: &str, v: &Value) -> Result<(u16, Value)> {
     let action = v["action"].as_str().unwrap_or("");
     if action == "create_profile" && v.as_object().is_some_and(|o| o.len() == 1) {
         create(db, actor).await?;
@@ -358,6 +411,31 @@ pub async fn web(req: &mut Request, db: &D1Database, actor: &str) -> Result<(u16
             };
             db.batch(vec![q(db,"UPDATE import_batches SET status=?3,approval_mode='manual',reviewed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE patient_id=?2 AND actor_subject=?1 AND batch_id=?4 AND (status='pending' OR (status='approved' AND approval_mode='auto')) AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_record=1 AND revoked_at IS NULL)",&[actor,&p,status,batch])?,q(db,"INSERT INTO import_events(patient_id,actor_subject,batch_id,source,operation,outcome) SELECT ?2,?1,?3,'web',?4,'success' WHERE changes()=1",&[actor,&p,batch,operation])?]).await?;
         }
+        "set_client_permission" if v.as_object().is_some_and(|o| o.len() == 4) => {
+            let client = v["clientId"].as_str().unwrap_or("");
+            let permission = v["permission"].as_str().unwrap_or("");
+            let Some(allowed) = v["allowed"].as_bool() else {
+                return Ok((400, json!({"error":"Boolean permission required"})));
+            };
+            if client.is_empty()
+                || client.len() > 512
+                || ![
+                    "can_read",
+                    "can_record",
+                    "can_export",
+                    "can_revise",
+                    "can_import",
+                ]
+                .contains(&permission)
+            {
+                return Ok((400, json!({"error":"Invalid client or permission"})));
+            }
+            let enabled = if allowed { "1" } else { "0" };
+            db.batch(vec![
+              q(db,&format!("UPDATE agent_grants SET {permission}=CAST(?4 AS INTEGER) WHERE patient_id=?2 AND actor_subject=?1 AND client_id=?3 AND approved_at IS NOT NULL AND revoked_at IS NULL AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_record=1 AND revoked_at IS NULL)"),&[actor,&p,client,enabled])?,
+              q(db,"INSERT INTO agent_scope_events(patient_id,actor_subject,client_id,permission,allowed) SELECT ?2,?1,?3,?4,CAST(?5 AS INTEGER) WHERE changes()=1",&[actor,&p,client,permission,enabled])?
+            ]).await?;
+        }
         "approve_client" | "revoke_client" if v.as_object().is_some_and(|o| o.len() == 2) => {
             let client = v["clientId"].as_str().unwrap_or("");
             if client.is_empty() || client.len() > 512 {
@@ -366,7 +444,7 @@ pub async fn web(req: &mut Request, db: &D1Database, actor: &str) -> Result<(u16
             let sql = if action == "approve_client" {
                 "UPDATE agent_grants SET can_read=1, can_record=1, approved_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),revoked_at=NULL WHERE patient_id=?2 AND actor_subject=?1 AND client_id=?3 AND revoked_at IS NULL AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND revoked_at IS NULL)"
             } else {
-                "UPDATE agent_grants SET can_read=0,can_record=0,revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE patient_id=?2 AND actor_subject=?1 AND client_id=?3 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND revoked_at IS NULL)"
+                "UPDATE agent_grants SET can_read=0,can_record=0,can_export=0,can_revise=0,can_import=0,revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE patient_id=?2 AND actor_subject=?1 AND client_id=?3 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND revoked_at IS NULL)"
             };
             let operation = if action == "approve_client" {
                 "approved"
@@ -383,6 +461,24 @@ pub async fn web(req: &mut Request, db: &D1Database, actor: &str) -> Result<(u16
         }
     }
     Ok((200, workspace(db, actor).await?))
+}
+pub async fn private_mcp(
+    db: &D1Database,
+    ledger: &D1Database,
+    identity: &Value,
+    input: &Value,
+) -> Result<Option<Value>> {
+    let epoch = crate::privacy::ready(db, ledger).await?;
+    let actor = identity["sub"].as_str().unwrap_or("");
+    if crate::privacy::deletion(ledger, actor).await?.is_some() {
+        crate::privacy::unchanged(db, ledger, epoch).await?;
+        return Ok(Some(
+            json!({"jsonrpc":"2.0","id":input["id"],"result":{"isError":true,"content":[{"type":"text","text":"Workspace deletion requested; access blocked"}]}}),
+        ));
+    }
+    let result = mcp(db, identity, input).await?;
+    crate::privacy::unchanged(db, ledger, epoch).await?;
+    Ok(result)
 }
 pub async fn mcp(db: &D1Database, identity: &Value, input: &Value) -> Result<Option<Value>> {
     let actor = identity["sub"].as_str().unwrap_or("");
@@ -595,7 +691,7 @@ fn import_tools() -> Vec<Value> {
  json!({"name":name,"description":if name=="preview_test_import"{"Preview a fixed fictional historical journal. Exclude uncertain rows; no health records are written."}else if name=="import_test_journal"{"Import the fictional journal in one step when auto-import is enabled; otherwise preview. Skip duplicates and exclude invalid or conflicting rows."}else{"Commit the reviewed fictional import after owner approval. Repeated imports do not duplicate records."},"inputSchema":{"type":"object","properties":properties,"required":["batchId"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}})
  }).collect()
 }
-const IMPORT_GATE:&str="EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND can_record=1 AND role='owner' AND revoked_at IS NULL) AND (?3='' OR EXISTS(SELECT 1 FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND client_id=?3 AND can_read=1 AND can_record=1 AND approved_at IS NOT NULL AND revoked_at IS NULL))";
+const IMPORT_GATE:&str="EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND can_read=1 AND can_record=1 AND role='owner' AND revoked_at IS NULL) AND (?3='' OR EXISTS(SELECT 1 FROM agent_grants WHERE patient_id=?2 AND actor_subject=?1 AND client_id=?3 AND can_read=1 AND can_record=1 AND can_import=1 AND approved_at IS NOT NULL AND revoked_at IS NULL))";
 async fn preview_import(
     db: &D1Database,
     actor: &str,

@@ -2,8 +2,11 @@
 //! No patient registration or health-data submission is enabled.
 use serde_json::{json, Value};
 
+mod auth;
 #[cfg(target_arch = "wasm32")]
 mod controls;
+#[cfg(target_arch = "wasm32")]
+mod privacy;
 mod report;
 #[cfg(target_arch = "wasm32")]
 mod storage;
@@ -203,13 +206,12 @@ mod runtime {
 
     // Verify a Clerk web-session token on the server. This endpoint never grants
     // clinical access; patient grants and audit storage are a later milestone.
-    const CLERK_ISSUER: &str = "https://dashing-jaguar-4868.clerk.accounts.dev";
+    const CLERK_ISSUER: &str = crate::auth::ISSUER;
     async fn verified_session(
         req: &Request,
         oauth: bool,
         identity: &mut Option<Value>,
     ) -> Result<&'static str> {
-        use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
         let authorization = match req.headers().get("Authorization")? {
             Some(v) => v,
             None => return Ok("missing_token"),
@@ -218,23 +220,17 @@ mod runtime {
             Some(v) if !v.is_empty() && v.len() <= 16384 => v,
             _ => return Ok("invalid_bearer"),
         };
-        let head = match decode_header(token) {
-            Ok(h)
-                if h.alg == Algorithm::RS256
-                    && h.crit.as_ref().is_none_or(|c| c.is_empty())
-                    && h.enc.is_none() =>
-            {
-                h
-            }
-            _ => return Ok("invalid_token_header"),
+        let head = match crate::auth::header(token) {
+            Ok(h) => h,
+            Err(code) => return Ok(code),
         };
         if oauth != (head.typ.as_deref() == Some("at+jwt")) {
             return Ok("invalid_token_type");
         }
-        let kid = match head.kid.as_deref() {
-            Some(k) if !k.is_empty() && k.len() < 256 => k,
-            _ => return Ok("missing_signing_key_id"),
-        };
+        if !oauth && head.typ.as_ref().is_some_and(|v| v != "JWT") {
+            return Ok("invalid_token_type");
+        }
+        let kid = head.kid.as_str();
         let url = Url::parse(&format!("{CLERK_ISSUER}/.well-known/jwks.json"))?;
         let mut resp = Fetch::Url(url).send().await?;
         if resp.status_code() != 200 {
@@ -255,92 +251,51 @@ mod runtime {
         let (Some(n), Some(e)) = (key["n"].as_str(), key["e"].as_str()) else {
             return Ok("invalid_public_key");
         };
-        let decoding = match DecodingKey::from_rsa_components(n, e) {
+        if !crate::auth::verify_rs256(token, n, e).await? {
+            return Ok("invalid_signature");
+        }
+        let now = (worker::js_sys::Date::now() / 1000.0) as u64;
+        let claims = match crate::auth::claims_after_signature(token, oauth, now) {
             Ok(v) => v,
-            Err(_) => return Ok("invalid_public_key"),
+            Err(code) => return Ok(code),
         };
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_issuer(&[CLERK_ISSUER]);
-        if oauth {
-            validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
-        } else {
-            validation.set_required_spec_claims(&["exp", "nbf", "iss", "sub"]);
-        }
-        validation.validate_nbf = true;
-        validation.leeway = 5;
-        // Clerk web session tokens do not require an audience claim. Restrict
-        // authorized party and require a signed session ID below; don't accept
-        // OAuth tokens in this route.
-        if oauth {
-            validation.set_audience(&["https://awg.dev/mcp"]);
-        } else {
-            validation.validate_aud = false;
-        }
-        let claims = match decode::<Value>(token, &decoding, &validation) {
-            Ok(v) => v.claims,
-            Err(e) => {
-                use jsonwebtoken::errors::ErrorKind;
-                return Ok(match e.kind() {
-                    ErrorKind::MissingRequiredClaim(claim) if claim == "nbf" => "missing_nbf",
-                    ErrorKind::MissingRequiredClaim(_) => "missing_claim",
-                    ErrorKind::ExpiredSignature => "expired_token",
-                    ErrorKind::ImmatureSignature => "not_yet_valid",
-                    ErrorKind::InvalidIssuer => "invalid_issuer",
-                    ErrorKind::InvalidSignature => "invalid_signature",
-                    _ => "invalid_token",
-                });
-            }
-        };
-        if oauth {
-            if !claims["sub"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("user_"))
-                || !claims["client_id"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty() && s.len() <= 512)
-                || !claims["scope"]
-                    .as_str()
-                    .is_some_and(|s| s.split_whitespace().any(|v| v == "openid"))
-            {
-                return Ok("missing_oauth_identity_or_scope");
-            }
-            *identity = Some(claims);
-            return Ok("verified");
-        }
-        let aud_ok = claims.get("aud").is_none()
-            || claims["aud"] == "https://awg.dev"
-            || claims["aud"]
-                .as_array()
-                .is_some_and(|values| values.iter().any(|v| v == "https://awg.dev"));
-
-        if !aud_ok {
-            return Ok("invalid_audience");
-        }
-        if claims["azp"] != "https://awg.dev" {
-            return Ok("invalid_authorized_party");
-        }
-        if claims["sts"] == "pending" {
-            return Ok("pending_account");
-        }
-        if !claims["sub"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("user_"))
-        {
-            return Ok("missing_user_identity");
-        }
-        if !claims["sid"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("sess_"))
-        {
-            return Ok("missing_session_identity");
-        }
         *identity = Some(claims);
         Ok("verified")
     }
 
+    async fn limited(env: &Env, key: String) -> Result<bool> {
+        Ok(!env.rate_limiter("AWG_RATE")?.limit(key).await?.success)
+    }
+    fn rate_response() -> Result<Response> {
+        let mut r = response(
+            r#"{"error":"Too many requests; try again shortly"}"#,
+            "application/json",
+            429,
+        )?;
+        r.headers_mut().set("Retry-After", "60")?;
+        Ok(r)
+    }
     #[event(fetch)]
     pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         let path = req.path();
+        if matches!(
+            path.as_str(),
+            "/api/session" | "/api/pilot" | "/mcp" | "/mcp/demo"
+        ) {
+            // Coarse pre-auth flood budget, route-isolated so the public demo cannot throttle private access.
+            let ip = req
+                .headers()
+                .get("CF-Connecting-IP")?
+                .unwrap_or_else(|| "unknown".into());
+            if limited(
+                &env,
+                format!("edge:{path}:{}", crate::privacy::owner_hash(&ip)),
+            )
+            .await?
+            {
+                return rate_response();
+            }
+        }
         if path == "/api/session" {
             if req.method() != Method::Get {
                 return response(r#"{"error":"Method not allowed"}"#, "application/json", 405);
@@ -390,8 +345,17 @@ mod runtime {
             match verified_session(&req, false, &mut identity).await {
                 Ok("verified") => {
                     let actor = identity.as_ref().unwrap()["sub"].as_str().unwrap();
+                    if limited(
+                        &env,
+                        format!("account:{}", crate::privacy::owner_hash(actor)),
+                    )
+                    .await?
+                    {
+                        return rate_response();
+                    }
                     let db = env.d1("AWG_DB")?;
-                    return match storage::web(&mut req, &db, actor).await {
+                    let ledger = env.d1("AWG_PRIVACY")?;
+                    return match storage::web(&mut req, &db, &ledger, actor).await {
                         Ok((status, body)) => {
                             response(&body.to_string(), "application/json", status)
                         }
@@ -479,8 +443,18 @@ mod runtime {
                 Err(_)=>return response("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}","application/json",400),
             };
             if let Some(identity) = identity {
+                let actor = identity["sub"].as_str().unwrap_or("");
+                if limited(
+                    &env,
+                    format!("account:{}", crate::privacy::owner_hash(actor)),
+                )
+                .await?
+                {
+                    return rate_response();
+                }
                 let db = env.d1("AWG_DB")?;
-                return match storage::mcp(&db, &identity, &input).await {
+                let ledger = env.d1("AWG_PRIVACY")?;
+                return match storage::private_mcp(&db, &ledger, &identity, &input).await {
                     Ok(Some(v)) => response(&v.to_string(), "application/json", 200),
                     Ok(None) => Ok(Response::empty()?.with_status(202)),
                     Err(_) => response(
@@ -522,9 +496,9 @@ mod tests {
     use super::*;
     #[test]
     fn clerk_header_allows_numeric_extension_without_bypassing_rs256() {
-        let h = jsonwebtoken::decode_header("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InN5bnRoZXRpYy10ZXN0LWtleSIsIm9pYXQiOjE3ODAwMDAwMDB9.e30.eA").expect("Clerk numeric extension must parse");
-        assert_eq!(h.alg, jsonwebtoken::Algorithm::RS256);
-        assert_eq!(h.kid.as_deref(), Some("synthetic-test-key"));
+        let h = crate::auth::header("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InN5bnRoZXRpYy10ZXN0LWtleSIsIm9pYXQiOjE3ODAwMDAwMDB9.e30.eA").expect("Clerk numeric extension must parse");
+        assert_eq!(h.alg, "RS256");
+        assert_eq!(h.kid, "synthetic-test-key");
         // This is a synthetic unsigned fixture: parsing a header alone grants no access.
     }
     #[test]

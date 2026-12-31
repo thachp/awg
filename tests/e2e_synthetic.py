@@ -60,6 +60,17 @@ try:
   assert c==expected,(body.get('action') if body else path,c,b.get('error') or b.get('code') or b.get('codes'))
   return b
  assert call(ot,path='/api/session')['authenticated']
+ # A valid token may not be altered or accepted under another JWT algorithm.
+ h,p,sig=ot.split('.')
+ payload=json.loads(base64.urlsafe_b64decode(p+'='*((-len(p))%4)))
+ payload['azp']='https://invalid.example'
+ altered=base64.urlsafe_b64encode(json.dumps(payload,separators=(',',':')).encode()).decode().rstrip('=')
+ bad_signature=('A' if sig[0]!='A' else 'B')+sig[1:]
+ head=json.loads(base64.urlsafe_b64decode(h+'='*((-len(h))%4)));head['alg']='none'
+ bad_header=base64.urlsafe_b64encode(json.dumps(head).encode()).decode().rstrip('=')
+ for bad in [h+'.'+altered+'.'+sig,h+'.'+p+'.'+bad_signature,bad_header+'.'+p+'.'+sig]:
+  assert api(bad,path='/api/session')[0]==401
+ print('Tampered payload, signature and algorithm rejected',flush=True)
  assert call(ct,path='/api/session')['authenticated']
  assert call(ot,{'action':'create_profile'})['profile']
  assert call(ct)['profile']==False
@@ -105,6 +116,20 @@ try:
  call(ct,{'action':'accept_caregiver_invite','code':code},expected=400)
  assert call(ct)['shared']==[]
  print('Revoked caregiver denied immediately, and old invite cannot regrant access',flush=True)
+ # Obtain an explicit new grant, then request deletion only for the isolated fixture.
+ invited=call(ot,{'action':'create_caregiver_invite','recipient':caregiver})['inviteCode']
+ call(ct,{'action':'accept_caregiver_invite','code':invited})
+ call(ct,{'action':'read_shared','patientId':patient})
+ call(ot,{'action':'request_deletion','confirm':'WRONG'},expected=400)
+ call(ct,{'action':'request_deletion','confirm':'DELETE TEST WORKSPACE'},expected=403)
+ deletion=call(ot,{'action':'request_deletion','confirm':'DELETE TEST WORKSPACE'})
+ assert deletion['deletionPending'] and deletion['activePurgedAt'] is None
+ assert call(ot)['deletionPending'] and 'records' not in call(ot)
+ assert call(ot,{'action':'create_profile'})['deletionPending']
+ call(ct,{'action':'read_shared','patientId':patient},expected=403)
+ call(ct,{'action':'accept_caregiver_invite','code':invited},expected=400)
+ assert call(ct)['shared']==[]
+ print('Explicit deletion request, owner-only confirmation, blocked recreation, caregiver and invite denial passed',flush=True)
  print('ALL LIVE DATA CONTROL CHECKS PASSED',flush=True)
 finally:
  for i in ids:

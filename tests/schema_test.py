@@ -13,6 +13,8 @@ class SchemaTest(unittest.TestCase):
         self.db.executescript((Path(__file__).parents[1]/"migrations"/"0004_auto_import.sql").read_text())
         self.db.executescript((Path(__file__).parents[1]/"migrations"/"0005_tracker_and_import_variant.sql").read_text())
         self.db.executescript((Path(__file__).parents[1]/"migrations"/"0006_data_control.sql").read_text())
+        self.db.executescript((Path(__file__).parents[1]/"migrations"/"0007_privacy_epoch.sql").read_text())
+        self.db.executescript((Path(__file__).parents[1]/"migrations"/"0008_assistant_permissions.sql").read_text())
         self.db.execute("INSERT INTO patients(id,owner_subject) VALUES ('p1','user_test_a'),('p2','user_test_b')")
         self.db.execute("INSERT INTO patient_grants VALUES ('p1','user_test_a','owner',1,1,NULL),('p2','user_test_b','owner',1,1,NULL)")
     def grant_read(self,subject,patient):
@@ -44,8 +46,24 @@ class SchemaTest(unittest.TestCase):
         self.assertFalse(allowed('user_test_a','p1','client_a'))
         self.db.execute("INSERT INTO agent_access_events(actor_subject,patient_id,client_id,operation,outcome) VALUES ('user_test_a','p1','client_a','revoked','success')")
         with self.assertRaises(sqlite3.IntegrityError): self.db.execute("DELETE FROM agent_access_events")
+    def test_advanced_assistant_scopes_are_separate(self):
+        import re
+        controls=(Path(__file__).parents[1]/'src'/'controls.rs').read_text()
+        storage=(Path(__file__).parents[1]/'src'/'storage.rs').read_text()
+        get=lambda text,key:re.search(r'const '+key+r':\s*&str\s*=\s*"([^"]+)";',text).group(1)
+        read=get(controls,'READ');export=get(controls,'EXPORT');write=get(controls,'WRITE');imp=get(storage,'IMPORT_GATE')
+        self.db.execute("INSERT INTO agent_grants(patient_id,actor_subject,client_id,can_read,can_record,approved_at) VALUES ('p1','user_test_a','c',1,1,'now')")
+        check=lambda gate,client='c':bool(self.db.execute("SELECT 1 WHERE "+gate,('user_test_a','p1',client)).fetchone())
+        self.assertTrue(check(read))
+        for gate in (export,write,imp):self.assertFalse(check(gate));self.assertTrue(check(gate,''))
+        self.db.execute("UPDATE agent_grants SET can_export=1,can_revise=1,can_import=1 WHERE client_id='c'")
+        for gate in (export,write,imp):self.assertTrue(check(gate))
+        self.db.execute("UPDATE agent_grants SET can_revise=0 WHERE client_id='c'")
+        self.assertFalse(check(write));self.assertTrue(check(export))
+        self.db.execute("UPDATE agent_grants SET revoked_at='now' WHERE client_id='c'")
+        for gate in (read,export,write,imp):self.assertFalse(check(gate))
     def test_import_gate_and_duplicate_across_batches(self):
-        self.db.execute("INSERT INTO agent_grants(patient_id,actor_subject,client_id,can_read,can_record,approved_at) VALUES ('p1','user_test_a','client_a',1,1,'now')")
+        self.db.execute("INSERT INTO agent_grants(patient_id,actor_subject,client_id,can_read,can_record,can_import,approved_at) VALUES ('p1','user_test_a','client_a',1,1,1,'now')")
         self.db.execute("INSERT INTO import_batches(patient_id,actor_subject,requester_client_id,batch_id,fixture,status) VALUES ('p1','user_test_a','client_a','batch1','sample-history-v1','pending')")
         source=(Path(__file__).parents[1]/'src'/'storage.rs').read_text()
         import re
@@ -80,7 +98,7 @@ class SchemaTest(unittest.TestCase):
         commit('batch3')
         self.assertEqual(self.db.execute("SELECT inserted_count FROM import_batches WHERE batch_id='batch3'").fetchone()[0],0)
     def test_auto_import_default_on_and_opt_out(self):
-        self.db.execute("INSERT INTO agent_grants(patient_id,actor_subject,client_id,can_read,can_record,approved_at) VALUES ('p1','user_test_a','client_a',1,1,'now')")
+        self.db.execute("INSERT INTO agent_grants(patient_id,actor_subject,client_id,can_read,can_record,can_import,approved_at) VALUES ('p1','user_test_a','client_a',1,1,1,'now')")
         self.db.execute("INSERT INTO import_batches(patient_id,actor_subject,requester_client_id,batch_id,fixture,status) VALUES ('p1','user_test_a','client_a','batch1','sample-history-v1','pending')")
         import re
         source=(Path(__file__).parents[1]/'src'/'storage.rs').read_text()
