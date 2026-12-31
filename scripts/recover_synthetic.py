@@ -14,6 +14,10 @@ COL = ",".join(COLS)
 def open_read(path):
     return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
 
+def reject_personal(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_journals'").fetchone() and db.execute("SELECT 1 FROM personal_journals LIMIT 1").fetchone():
+        raise ValueError("Personal journals present: do not copy with fictional-only tooling")
+
 def recover(current, backup, output, approved, authority):
     """Copy CURRENT only; recover explicitly allowed histories proven by its audit."""
     current, backup, output = map(lambda p: Path(p).resolve(), (current, backup, output))
@@ -28,6 +32,7 @@ def recover(current, backup, output, approved, authority):
             db.execute("BEGIN")
             if db.execute("PRAGMA integrity_check").fetchone() != ("ok",):
                 raise ValueError("Snapshot corrupt")
+            reject_personal(db)
             if db.execute("SELECT count(*) FROM patients WHERE mode!='synthetic'").fetchone()[0]:
                 raise ValueError("Fictional data only")
         ledger.execute("PRAGMA query_only=ON")

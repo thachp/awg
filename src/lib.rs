@@ -6,6 +6,9 @@ mod auth;
 #[cfg(target_arch = "wasm32")]
 mod controls;
 #[cfg(target_arch = "wasm32")]
+mod personal;
+mod personal_model;
+#[cfg(target_arch = "wasm32")]
 mod privacy;
 mod report;
 #[cfg(target_arch = "wasm32")]
@@ -275,12 +278,25 @@ mod runtime {
         r.headers_mut().set("Retry-After", "60")?;
         Ok(r)
     }
+    fn personal_enabled(env: &Env, actor: &str) -> bool {
+        let mode = env
+            .var("AWG_PERSONAL_MODE")
+            .ok()
+            .map(|x| x.to_string())
+            .unwrap_or_default();
+        mode == "enabled"
+            || (mode == "test"
+                && env
+                    .var("AWG_PERSONAL_TEST_OWNERS")
+                    .ok()
+                    .is_some_and(|v| v.to_string().split(',').any(|id| id == actor)))
+    }
     #[event(fetch)]
     pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         let path = req.path();
         if matches!(
             path.as_str(),
-            "/api/session" | "/api/pilot" | "/mcp" | "/mcp/demo"
+            "/api/session" | "/api/pilot" | "/api/personal" | "/mcp" | "/mcp/demo"
         ) {
             // Coarse pre-auth flood budget, route-isolated so the public demo cannot throttle private access.
             let ip = req
@@ -333,7 +349,7 @@ mod runtime {
             }
             return response(&json!({"resource":"https://awg.dev/mcp","authorization_servers":[CLERK_ISSUER],"scopes_supported":["openid"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
         }
-        if path == "/api/pilot" {
+        if path == "/api/pilot" || path == "/api/personal" {
             if req
                 .headers()
                 .get("Origin")?
@@ -355,7 +371,19 @@ mod runtime {
                     }
                     let db = env.d1("AWG_DB")?;
                     let ledger = env.d1("AWG_PRIVACY")?;
-                    return match storage::web(&mut req, &db, &ledger, actor).await {
+                    if path == "/api/personal" && !personal_enabled(&env, actor) {
+                        return response(
+                            "{\"error\":\"Personal journal is not available\"}",
+                            "application/json",
+                            404,
+                        );
+                    }
+                    let outcome = if path == "/api/personal" {
+                        crate::personal::web(&mut req, &db, &ledger, actor).await
+                    } else {
+                        storage::web(&mut req, &db, &ledger, actor).await
+                    };
+                    return match outcome {
                         Ok((status, body)) => {
                             response(&body.to_string(), "application/json", status)
                         }
@@ -454,7 +482,41 @@ mod runtime {
                 }
                 let db = env.d1("AWG_DB")?;
                 let ledger = env.d1("AWG_PRIVACY")?;
-                return match storage::private_mcp(&db, &ledger, &identity, &input).await {
+                let personal_on = personal_enabled(&env, actor);
+                let personal_call = input["method"] == "tools/call"
+                    && matches!(
+                        input["params"]["name"].as_str(),
+                        Some("get_my_personal_records" | "log_my_personal_record")
+                    );
+                let outcome = if personal_call {
+                    if !personal_on {
+                        Ok(Some(
+                            json!({"jsonrpc":"2.0","id":input["id"],"result":{"content":[{"type":"text","text":"Personal journal is not available"}],"isError":true}}),
+                        ))
+                    } else {
+                        crate::personal::mcp(&db, &ledger, &identity, &input).await
+                    }
+                } else if personal_on
+                    && matches!(input["method"].as_str(), Some("initialize" | "tools/list"))
+                {
+                    let mut result = storage::mcp(&db, &identity, &input).await?;
+                    if let Some(v) = result.as_mut() {
+                        if input["method"] == "initialize" && v.get("result").is_some() {
+                            v["result"]["instructions"]=json!("Personal journal and fictional test tools are separate. Only log personal data using explicit personal tools, for the consenting account owner, after separate ChatGPT approval. Never submit real data to fictional tools. Do not infer clinical facts.");
+                        }
+                        if input["method"] == "tools/list"
+                            && identity["client_id"] == "https://chatgpt.com/oauth/client.json"
+                        {
+                            if let Some(tools) = v["result"]["tools"].as_array_mut() {
+                                tools.extend(crate::personal::tools());
+                            }
+                        }
+                    }
+                    Ok(result)
+                } else {
+                    storage::private_mcp(&db, &ledger, &identity, &input).await
+                };
+                return match outcome {
                     Ok(Some(v)) => response(&v.to_string(), "application/json", 200),
                     Ok(None) => Ok(Response::empty()?.with_status(202)),
                     Err(_) => response(
@@ -481,6 +543,7 @@ mod runtime {
             "/terms" | "/terms-of-service" => public_page(include_str!("../web/pages/terms.html")),
             "/privacy" | "/privacy-policy" => public_page(include_str!("../web/pages/privacy.html")),
             "/consumer-health-privacy" => public_page(include_str!("../web/pages/consumer-health-privacy.html")),
+            "/personal-privacy" => public_page(include_str!("../web/pages/personal-privacy.html")),
             "/dashboard" => response(include_str!("../web/dist/index.html"),"text/html; charset=utf-8",200),
             "/assets/connect.js" => response(include_str!("../web/pages/connect.js"),"text/javascript; charset=utf-8",200),
             "/assets/style.css" => response(include_str!("../web/dist/assets/style.css"),"text/css; charset=utf-8",200),

@@ -5,7 +5,7 @@ Never mutates the source or authority. Never claims backup deletion.
 from contextlib import closing
 import argparse, hashlib, json, os, sqlite3
 from pathlib import Path
-from recover_synthetic import open_read
+from recover_synthetic import open_read, reject_personal
 
 def purge(current,authority,output,patient):
     current,authority,output=map(lambda p:Path(p).resolve(),(current,authority,output))
@@ -14,6 +14,7 @@ def purge(current,authority,output,patient):
         for db in (cur,ledger):
             db.execute("PRAGMA query_only=ON");db.execute("BEGIN")
             if db.execute("PRAGMA integrity_check").fetchone()!=("ok",):raise ValueError("Corrupt input")
+        reject_personal(cur)
         a=ledger.execute("SELECT epoch FROM authority WHERE singleton=1 AND pending=0").fetchone()
         if not a or a!=cur.execute("SELECT epoch FROM privacy_epoch WHERE singleton=1").fetchone():raise ValueError("Authority mismatch")
         owner=cur.execute("SELECT owner_subject FROM patients WHERE id=? AND mode='synthetic'",(patient,)).fetchone()

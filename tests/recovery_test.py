@@ -58,6 +58,11 @@ class RecoveryTest(unittest.TestCase):
     def test_reject_stale_authority(self):
         with sqlite3.connect(self.ledger) as db:db.execute("UPDATE authority SET epoch=1")
         with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[('p','r')],self.ledger)
+    def test_reject_personal_data_copy(self):
+        with sqlite3.connect(self.cur) as db:
+            db.execute("INSERT INTO personal_journals(owner_hash,collection,policy_version) VALUES ('fixture',1,'fixture')")
+        with self.assertRaises(ValueError):recover(self.cur,self.old,self.out,[('p','r')],self.ledger)
+        self.assertFalse(self.out.exists())
     def test_reject_deleted(self):
         with sqlite3.connect(self.ledger) as db:
             db.execute("INSERT INTO authority_events(epoch,action,owner_hash) VALUES (0,'request_deletion','opaque')")

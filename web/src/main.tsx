@@ -2,6 +2,7 @@ import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ClerkProvider, Show, SignInButton, SignUpButton, UserButton, useAuth } from '@clerk/react';
 import './styles.css';
+import PersonalJournal from './PersonalJournal';
 
 type View = 'all' | 'pain' | 'bp';
 type Quantity = { value: number; unit: string };
@@ -163,6 +164,8 @@ function PrivateWorkspace() {
   </section>
 }
 
+function SignedInWorkspaces(){ const [personalVisible,setPersonalVisible]=useState(false); return <><PersonalJournal onAvailable={setPersonalVisible}/>{personalVisible?<details><summary>Fictional test workspace (optional)</summary><PrivateWorkspace/></details>:<PrivateWorkspace/>}</> }
+
 function App() {
   const [view, setView] = useState<View>('all');
   const [records, setRecords] = useState<DemoRecord[]>([]);
@@ -190,8 +193,8 @@ function App() {
   return <>
     <header><a className="brand" href="/"><div className="logo" aria-hidden="true">a<span>.</span></div><div><strong>AWG</strong><small>A Wellness Guide</small></div></a><nav aria-label="Primary navigation"><a href="#overview">Overview</a><a href="#conditions">Conditions</a><a href="#timeline">Timeline</a></nav><AuthControls/></header>
     <main>
-      <p className="notice"><strong>Private health journal · Preview</strong> Fictional example data. Development account sign-in is available when configured; real health recording, imports and sharing are disabled. The account-specific workspace accepts fixed fictional samples only. Do not enter real health information.</p>
-      {publishableKey&&<Show when="signed-in"><PrivateWorkspace/></Show>}
+      <p className="notice"><strong>Private health journal · Preview</strong> The public examples and test workspace use fictional data only. If personal journals are available to your account, use their separate consent and logging controls. Never enter real health information into sample tools.</p>
+      {publishableKey&&<Show when="signed-in"><SignedInWorkspaces/></Show>}
       <section id="overview"><p className="eyebrow">YOUR HEALTH, IN CONTEXT</p><h1>Your day, one record at a time.</h1><p className="sub">A quiet, personal space to understand your symptoms, measurements and care over time.</p>
         <div className="toolbar"><h2>Health overview</h2><label htmlFor="view">Tracking view</label><select id="view" value={view} onChange={e => setView(e.target.value as View)}><option value="all">All conditions</option><option value="pain">Endometriosis</option><option value="bp">Hypertension</option></select></div>
         {error && <p role="alert" className="error">Unable to load the synthetic dataset. Please refresh.</p>}
