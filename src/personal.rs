@@ -1,12 +1,12 @@
 //! Opt-in self-service journal. Distinct tables, explicit per-account collection and
 //! ChatGPT sharing permissions, independent deletion tombstones and privacy epoch.
 use crate::{
+    personal_crypto::{JournalKey, KeyRing},
     personal_model, privacy,
     storage::{q, valid_key},
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use worker::{d1::D1Database, Error, Method, Request, Result};
+use worker::{d1::D1Database, Env, Error, Method, Request, Result};
 const VERSION: &str = "personal-2026-12-30-v1";
 const FIXTURE_TEXT: &str = "FICTIONAL AWG MCP fixture";
 const FIXTURE_TIME: &str = "2026-12-30T00:00:00Z";
@@ -90,8 +90,56 @@ fn offset(v: &Value) -> Option<u64> {
         v["offset"].as_u64().filter(|n| *n <= 1_000_000)
     }
 }
+async fn journal_key(db: &D1Database, env: &Env, h: &str, journal: &str) -> Result<JournalKey> {
+    let wrapped = q(
+        db,
+        "SELECT wrapped_dek FROM personal_journal_keys WHERE owner_hash=?1",
+        &[h],
+    )?
+    .first::<String>(Some("wrapped_dek"))
+    .await?
+    .ok_or_else(failure)?;
+    KeyRing::from_env(env)?.open(h, journal, &wrapped).await
+}
+async fn ensure_key(
+    db: &D1Database,
+    env: &Env,
+    h: &str,
+    journal: &str,
+    client: &str,
+    gate: &str,
+) -> Result<JournalKey> {
+    let ring = KeyRing::from_env(env)?;
+    if let Some(wrapped) = q(
+        db,
+        "SELECT wrapped_dek FROM personal_journal_keys WHERE owner_hash=?1",
+        &[h],
+    )?
+    .first::<String>(Some("wrapped_dek"))
+    .await?
+    {
+        return ring.open(h, journal, &wrapped).await;
+    }
+    // Never attach a new key to a journal containing any legacy payload.
+    if q(
+        db,
+        "SELECT 1 AS present FROM personal_records WHERE owner_hash=?1 LIMIT 1",
+        &[h],
+    )?
+    .first::<i64>(Some("present"))
+    .await?
+    .is_some()
+    {
+        return Err(failure());
+    }
+    let wrapped = ring.create(h, journal).await?;
+    q(db,&format!("INSERT INTO personal_journal_keys(owner_hash,wrapped_dek) SELECT ?1,?5 WHERE {gate} AND EXISTS(SELECT 1 FROM personal_journals WHERE owner_hash=?1 AND journal_id=?4) AND NOT EXISTS(SELECT 1 FROM personal_records WHERE owner_hash=?1) ON CONFLICT(owner_hash) DO NOTHING"),&[h,VERSION,client,journal,&wrapped])?.run().await?;
+    // Concurrent first writes race safely: both use the persisted winner.
+    journal_key(db, env, h, journal).await
+}
 async fn page(
     db: &D1Database,
+    env: &Env,
     h: &str,
     client: Option<&str>,
     off: u64,
@@ -106,7 +154,7 @@ async fn page(
     let source = if client.is_some() { "mcp" } else { "web" };
     let op = if include_voided { "export" } else { "read" };
     let off = off.to_string();
-    let res=db.batch(vec![q(db,&format!("SELECT 1 AS allowed WHERE {where_sql}"),&[h,VERSION,c])?,q(db,&format!("SELECT resource_json,voided_at FROM personal_records WHERE owner_hash=?1 AND {where_sql} {} ORDER BY julianday(effective_at) DESC,resource_id LIMIT 101 OFFSET CAST(?4 AS INTEGER)",if include_voided{""}else{"AND voided_at IS NULL"}),&[h,VERSION,c,&off])?,q(db,&format!("INSERT INTO personal_audit(owner_hash,source,operation,recipient_ref) SELECT ?1,?4,?5,NULLIF(?3,'') WHERE {where_sql}"),&[h,VERSION,c,source,op])?]).await?;
+    let res=db.batch(vec![q(db,&format!("SELECT 1 AS allowed WHERE {where_sql}"),&[h,VERSION,c])?,q(db,&format!("SELECT resource_id,effective_at,resource_json,voided_at FROM personal_records WHERE owner_hash=?1 AND {where_sql} {} ORDER BY julianday(effective_at) DESC,resource_id LIMIT 101 OFFSET CAST(?4 AS INTEGER)",if include_voided{""}else{"AND voided_at IS NULL"}),&[h,VERSION,c,&off])?,q(db,&format!("INSERT INTO personal_audit(owner_hash,source,operation,recipient_ref) SELECT ?1,?4,?5,NULLIF(?3,'') WHERE {where_sql}"),&[h,VERSION,c,source,op])?]).await?;
     if res[0].results::<Value>()?.is_empty() {
         return Ok(error("Personal journal access not approved. Review collection and ChatGPT permissions in the dashboard."));
     }
@@ -116,25 +164,39 @@ async fn page(
     } else {
         None
     };
-    let records =
-        rows.iter()
-            .take(100)
-            .map(|r| {
-                let mut v =
-                    serde_json::from_str::<Value>(r["resource_json"].as_str().ok_or_else(failure)?)
-                        .map_err(|_| failure())?;
-                if !r["voided_at"].is_null() {
-                    v["meta"]["tag"].as_array_mut().ok_or_else(failure)?.push(
-                        json!({"system":"https://awg.dev/codes/record-status","code":"voided"}),
-                    );
-                }
-                Ok::<Value, Error>(v)
-            })
-            .collect::<Result<Vec<_>>>()?;
+    let mut records = Vec::new();
+    if !rows.is_empty() {
+        let journal = q(
+            db,
+            "SELECT journal_id FROM personal_journals WHERE owner_hash=?1 AND deleting=0",
+            &[h],
+        )?
+        .first::<String>(Some("journal_id"))
+        .await?
+        .ok_or_else(failure)?;
+        let key = journal_key(db, env, h, &journal).await?;
+        for r in rows.iter().take(100) {
+            let mut v = key
+                .open_record(
+                    r["resource_id"].as_str().ok_or_else(failure)?,
+                    r["effective_at"].as_str().ok_or_else(failure)?,
+                    r["resource_json"].as_str().ok_or_else(failure)?,
+                )
+                .await?;
+            if !r["voided_at"].is_null() {
+                v["meta"]["tag"]
+                    .as_array_mut()
+                    .ok_or_else(failure)?
+                    .push(json!({"system":"https://awg.dev/codes/record-status","code":"voided"}));
+            }
+            records.push(v);
+        }
+    }
     Ok(json!({"personal":true,"records":records,"nextOffset":next}))
 }
 async fn log(
     db: &D1Database,
+    env: &Env,
     h: &str,
     client: Option<&str>,
     a: &Value,
@@ -168,7 +230,7 @@ async fn log(
         ));
     };
     let id = key;
-    let (k, time, mut resource) = match personal_model::make(a, id, &j) {
+    let (_k, time, mut resource) = match personal_model::make(a, id, &j) {
         Ok(v) => v,
         Err(e) => return Ok(error(e)),
     };
@@ -177,10 +239,11 @@ async fn log(
     }
     let mut canonical = a.clone();
     canonical.as_object_mut().unwrap().remove("idempotencyKey");
-    let digest = format!("{:x}", Sha256::digest(canonical.to_string().as_bytes()));
-    let rj = resource.to_string();
+    let crypto = ensure_key(db, env, h, &j, c, &gate).await?;
+    let digest = crypto.digest(id, &canonical).await?;
+    let rj = crypto.seal_record(id, &time, &resource).await?;
     let source = if client.is_some() { "mcp" } else { "web" };
-    let res=db.batch(vec![q(db,&format!("INSERT INTO personal_records(owner_hash,resource_id,idempotency_key,request_hash,effective_at,kind,resource_json) SELECT ?1,?4,?4,?5,?6,?7,?8 WHERE {gate} ON CONFLICT(owner_hash,idempotency_key) DO NOTHING"),&[h,VERSION,c,id,&digest,&time,&k,&rj])?,q(db,&format!("INSERT INTO personal_audit(owner_hash,source,operation,recipient_ref,record_id) SELECT ?1,?5,'create',NULLIF(?3,''),?4 WHERE changes()=1 AND {gate}"),&[h,VERSION,c,id,source])?,q(db,&format!("SELECT request_hash,resource_json,voided_at FROM personal_records WHERE owner_hash=?1 AND idempotency_key=?4 AND {gate}"),&[h,VERSION,c,id])?]).await?;
+    let res=db.batch(vec![q(db,&format!("INSERT INTO personal_records(owner_hash,resource_id,idempotency_key,request_hash,effective_at,kind,resource_json) SELECT ?1,?4,?4,?5,?6,?7,?8 WHERE {gate} ON CONFLICT(owner_hash,idempotency_key) DO NOTHING"),&[h,VERSION,c,id,&digest,&time,"encrypted",&rj])?,q(db,&format!("INSERT INTO personal_audit(owner_hash,source,operation,recipient_ref,record_id) SELECT ?1,?5,'create',NULLIF(?3,''),?4 WHERE changes()=1 AND {gate}"),&[h,VERSION,c,id,source])?,q(db,&format!("SELECT request_hash,effective_at,resource_json,voided_at FROM personal_records WHERE owner_hash=?1 AND idempotency_key=?4 AND {gate}"),&[h,VERSION,c,id])?]).await?;
     let rows = res[2].results::<Value>()?;
     let Some(row) = rows.first() else {
         return Ok(error("Personal record not saved"));
@@ -191,12 +254,18 @@ async fn log(
     if !row["voided_at"].is_null() {
         return Ok(error("That entry was voided"));
     }
-    let saved = serde_json::from_str::<Value>(row["resource_json"].as_str().ok_or_else(failure)?)
-        .map_err(|_| failure())?;
+    let saved = crypto
+        .open_record(
+            id,
+            row["effective_at"].as_str().ok_or_else(failure)?,
+            row["resource_json"].as_str().ok_or_else(failure)?,
+        )
+        .await?;
     Ok(json!({"personal":true,"record":saved}))
 }
 pub async fn web(
     req: &mut Request,
+    env: &Env,
     db: &D1Database,
     ledger: &D1Database,
     actor: &str,
@@ -222,7 +291,14 @@ pub async fn web(
     if req.method() == Method::Get {
         let mut v = gate.decorate(first_state);
         if v["hasJournal"] == true {
-            v["page"] = page(db, &h, None, 0, false).await?;
+            // A missing/invalid key blocks content and writes, but must never
+            // hide withdrawal or deletion controls from the authenticated owner.
+            match page(db, env, &h, None, 0, false).await {
+                Ok(page) => v["page"] = page,
+                Err(_) => {
+                    v["contentUnavailable"] = json!(true);
+                }
+            }
         }
         privacy::unchanged(db, ledger, epoch).await?;
         return Ok((200, v));
@@ -259,6 +335,7 @@ pub async fn web(
                 && v["adultSelf"] == true
                 && (fixture || v["usResident"] == true) =>
         {
+            let _ = KeyRing::from_env(env)?;
             let n = privacy::begin(ledger, epoch, actor, "personal_collection").await?;
             db.batch(vec![q(db,"INSERT INTO personal_journals(owner_hash,collection,policy_version) VALUES (?1,1,?2) ON CONFLICT(owner_hash) DO UPDATE SET collection=1,policy_version=excluded.policy_version WHERE deleting=0",&[&h,VERSION])?,q(db,"INSERT INTO personal_audit(owner_hash,source,operation) VALUES (?1,'web','collection.accept')",&[&h])?]).await?;
             privacy::finish(db, ledger, n).await?;
@@ -298,12 +375,12 @@ pub async fn web(
             privacy::finish(db, ledger, n).await?;
             return Ok((200, gate.decorate(state(db, ledger, &h).await?)));
         }
-        "log" => outcome = log(db, &h, None, &v["entry"], fixture).await?,
+        "log" => outcome = log(db, env, &h, None, &v["entry"], fixture).await?,
         "list" | "export" => {
             let Some(off) = offset(&v) else {
                 return Ok((400, error("Invalid page offset")));
             };
-            outcome = page(db, &h, None, off, action == "export").await?
+            outcome = page(db, env, &h, None, off, action == "export").await?
         }
         "void" => {
             let rid = v["recordId"].as_str().unwrap_or("");
@@ -373,6 +450,11 @@ pub async fn web(
                 q(db, "DELETE FROM personal_audit WHERE owner_hash=?1", &[&h])?,
                 q(
                     db,
+                    "DELETE FROM personal_journal_keys WHERE owner_hash=?1",
+                    &[&h],
+                )?,
+                q(
+                    db,
                     "DELETE FROM personal_journals WHERE owner_hash=?1",
                     &[&h],
                 )?,
@@ -380,7 +462,7 @@ pub async fn web(
             .await?;
             let exists = q(
                 db,
-                "SELECT 1 AS present FROM personal_journals WHERE owner_hash=?1",
+                "SELECT 1 AS present WHERE EXISTS(SELECT 1 FROM personal_journals WHERE owner_hash=?1) OR EXISTS(SELECT 1 FROM personal_journal_keys WHERE owner_hash=?1)",
                 &[&h],
             )?
             .first::<i64>(Some("present"))
@@ -406,6 +488,7 @@ pub async fn web(
 }
 pub async fn mcp(
     db: &D1Database,
+    env: &Env,
     ledger: &D1Database,
     identity: &Value,
     input: &Value,
@@ -438,11 +521,11 @@ pub async fn mcp(
                     .is_some_and(|x| x.keys().all(|k| k == "offset")) =>
         {
             match offset(args) {
-                Some(off) => page(db, &h, Some(client), off, false).await?,
+                Some(off) => page(db, env, &h, Some(client), off, false).await?,
                 None => error("Invalid page offset"),
             }
         }
-        Some("log_my_personal_record") => log(db, &h, Some(client), args, fixture).await?,
+        Some("log_my_personal_record") => log(db, env, &h, Some(client), args, fixture).await?,
         _ => error("Unknown personal journal tool"),
     };
     privacy::unchanged(db, ledger, epoch).await?;

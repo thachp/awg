@@ -7,6 +7,8 @@ mod auth;
 mod controls;
 #[cfg(target_arch = "wasm32")]
 mod personal;
+#[cfg(target_arch = "wasm32")]
+mod personal_crypto;
 mod personal_gate;
 mod personal_model;
 mod preferences;
@@ -301,7 +303,13 @@ mod runtime {
             .var("AWG_PERSONAL_TEST_OWNERS")
             .ok()
             .is_some_and(|v| v.to_string().split(',').any(|id| id == actor));
-        crate::personal_gate::PersonalGate::new(&mode, &mcp_mode, fixture_owner)
+        let mut gate = crate::personal_gate::PersonalGate::new(&mode, &mcp_mode, fixture_owner);
+        // Missing material suspends collection and assistant use, not owner rights.
+        if (gate.collect || gate.mcp) && crate::personal_crypto::KeyRing::from_env(env).is_err() {
+            gate.collect = false;
+            gate.mcp = false;
+        }
+        gate
     }
     #[event(fetch)]
     pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
@@ -449,6 +457,7 @@ mod runtime {
                     let outcome = if path == "/api/personal" {
                         crate::personal::web(
                             &mut req,
+                            &env,
                             &db,
                             &ledger,
                             actor,
@@ -600,7 +609,8 @@ mod runtime {
                             json!({"jsonrpc":"2.0","id":input["id"],"result":{"content":[{"type":"text","text":"Personal journal is not available"}],"isError":true}}),
                         ))
                     } else {
-                        crate::personal::mcp(&db, &ledger, &identity, &input, gate.fixture).await
+                        crate::personal::mcp(&db, &env, &ledger, &identity, &input, gate.fixture)
+                            .await
                     }
                 } else if !is_journal_tool_call(&input) {
                     // Negotiation and unsupported protocol requests are not patient-data operations.
