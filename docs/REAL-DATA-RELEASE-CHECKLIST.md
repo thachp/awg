@@ -1,5 +1,7 @@
 # Real personal wellness data: release decision (Dec 31, 2026)
 
+**December 31, 2026 — owner-directed initial consumer release:** Real personal web collection and verified ChatGPT MCP access are now enabled after explicit owner direction, deployment-key recovery verification, live cryptographic readiness, isolated fabricated tests, and publication of updated consent notices. Canonical private endpoint: `https://awg.dev/mcp` (OAuth); previous journal URLs remain compatible. Public demo is fictional. Scope is U.S. adults recording their own wellness observations; no HIPAA-regulated PHI, clinical/provider use, minors, or records belonging to others. Collection and ChatGPT sharing are separate affirmative choices. No real records were submitted during engineering tests. Independent legal review, actual recipient rights/notice handling, operator monitoring at privacy@awg.dev, and backup-expiry evidence remain ongoing obligations; this release is not a compliance certification. Historical pre-launch sections below describe prior states, not the current deployment.
+
 **Current status — Dec 31, 2026 (Better Auth signed OAuth repair):** web and MCP real-data gates are OFF. The development site remains deployed and works with fabricated records only. The earlier review below is retained as a historical gap analysis; the current status here supersedes old references to Clerk, combined flags and missing configuration.
 
 | Area | Current evidence / remaining gate |

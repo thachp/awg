@@ -25,6 +25,15 @@ class Journal(unittest.TestCase):
   self.assertEqual(self.log(A,CLIENT,'a'),0);self.assertEqual(self.log(A,'','a'),1)
   self.grant(A,1,0);self.assertEqual(self.read(A,CLIENT),[('a',)]);self.assertEqual(self.log(A,CLIENT,'b'),0)
   self.grant(A,0,1);self.assertEqual(self.read(A,CLIENT),[]);self.assertEqual(self.log(A,CLIENT,'b'),1)
+ def test_new_collection_consent_does_not_restore_prior_assistant_grant(self):
+  self.consent(A);self.consent(B);self.grant(A,1,1);self.grant(B,1,1)
+  self.db.execute("UPDATE personal_journals SET policy_version='old' WHERE owner_hash=?",(A,))
+  self.assertFalse(self.permitted(A,CLIENT,'read'))
+  self.db.execute(constant('RESET_OUTDATED_GRANTS'),(A,VERSION))
+  self.db.execute("UPDATE personal_journals SET collection=1,policy_version=? WHERE owner_hash=?",(VERSION,A))
+  self.assertFalse(self.permitted(A,CLIENT,'read'));self.assertFalse(self.permitted(A,CLIENT,'write'))
+  self.assertTrue(self.permitted(B,CLIENT,'read'))
+  self.grant(A,1,0);self.assertTrue(self.permitted(A,CLIENT,'read'));self.assertFalse(self.permitted(A,CLIENT,'write'))
  def test_isolation_and_client_binding(self):
   self.consent(A);self.consent(B);self.grant(A,1,1);self.grant(B,1,1)
   self.log(A,CLIENT,'a');self.log(B,CLIENT,'b')

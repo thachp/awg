@@ -1,5 +1,7 @@
 # AWG personal journal: public release decision
 
+**December 31, 2026 — owner-directed initial consumer release:** Real personal web collection and verified ChatGPT MCP access are now enabled after explicit owner direction, deployment-key recovery verification, live cryptographic readiness, isolated fabricated tests, and publication of updated consent notices. Canonical private endpoint: `https://awg.dev/mcp` (OAuth); previous journal URLs remain compatible. Public demo is fictional. Scope is U.S. adults recording their own wellness observations; no HIPAA-regulated PHI, clinical/provider use, minors, or records belonging to others. Collection and ChatGPT sharing are separate affirmative choices. No real records were submitted during engineering tests. Independent legal review, actual recipient rights/notice handling, operator monitoring at privacy@awg.dev, and backup-expiry evidence remain ongoing obligations; this release is not a compliance certification. Historical pre-launch sections below describe prior states, not the current deployment.
+
 Status: feature built and hosted only against two fabricated test accounts. Production real collection remains off. No HIPAA compliance claim; direct-to-consumer adult self-reported wellness journal, not a provider or an EHR. The public demo must never accept real health information.
 
 ## Verified engineering milestone

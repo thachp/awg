@@ -426,6 +426,7 @@ mod runtime {
                 | "/mcp/connection-check"
                 | "/mcp/journal"
                 | "/mcp/journal-v2"
+                | "/health/crypto"
         ) {
             // Coarse pre-auth flood budget, route-isolated so the public demo cannot throttle private access.
             let ip = req
@@ -728,10 +729,11 @@ mod runtime {
                             && input["method"] == "initialize"
                             && v.get("result").is_some()
                         {
+                            if !gate.fixture { v["result"]["serverInfo"]["name"] = json!("awg-personal-journal"); }
                             v["result"]["instructions"] = json!(if gate.fixture {
                                 "All tools in this integration test use fictional records only. Never enter real health information. The personal integration fixture is isolated from the future personal journal."
                             } else {
-                                "Personal journal and fictional test tools are separate. Only log personal data using explicit personal tools, for the consenting account owner, after separate ChatGPT approval. Never submit real data to fictional tools. Do not infer clinical facts."
+                                "Use these personal journal tools only for the consenting account owner, after separate ChatGPT approval. Log only the user’s own reported observations. Do not infer clinical facts."
                             });
                         }
                         if personal_on
@@ -739,11 +741,17 @@ mod runtime {
                             && identity["client_id"] == "https://chatgpt.com/oauth/client.json"
                         {
                             if let Some(tools) = v["result"]["tools"].as_array_mut() {
-                                tools.extend(crate::personal::tools(gate.fixture));
+                                if gate.fixture {
+                                    tools.extend(crate::personal::tools(true));
+                                } else {
+                                    *tools = crate::personal::tools(false);
+                                }
                             }
                         }
                     }
                     Ok(result)
+                } else if personal_on && !gate.fixture {
+                    Ok(Some(json!({"jsonrpc":"2.0","id":input["id"],"result":{"content":[{"type":"text","text":"The fictional test workspace is no longer part of the personal journal. Refresh your tools and use the personal journal tools. The public demo remains at https://awg.dev/mcp/demo."}],"isError":true}})))
                 } else {
                     storage::private_mcp(&db, &ledger, &identity, &input).await
                 };
@@ -790,7 +798,7 @@ mod runtime {
                 public_page(include_str!("../web/pages/consumer-health-privacy.html"))
             }
             "/personal-privacy" => public_page(include_str!("../web/pages/personal-privacy.html")),
-            "/dashboard" | "/sign-in" | "/sign-up" | "/consent" | "/reset-password" => response(
+            "/dashboard" | "/demo" | "/sign-in" | "/sign-up" | "/consent" | "/reset-password" => response(
                 include_str!("../web/dist/index.html"),
                 "text/html; charset=utf-8",
                 200,
@@ -812,6 +820,13 @@ mod runtime {
             ),
             "/api/demo/records" => {
                 response(&sample_bundle().to_string(), "application/fhir+json", 200)
+            }
+            "/health/crypto" => {
+                if req.method() != Method::Get {
+                    return response(r#"{"error":"Method not allowed"}"#,"application/json",405);
+                }
+                let ok = crate::personal_crypto::readiness(&env).await.is_ok();
+                response(&json!({"status":if ok {"ok"}else{"unavailable"},"synthetic_only":true}).to_string(),"application/json",if ok {200}else{503})
             }
             "/health" => {
                 let gate = personal_gate(&env, "");

@@ -147,15 +147,17 @@ function PrivateWorkspace() {
   </section>
 }
 
-function SignedInWorkspaces(){ const [personalVisible,setPersonalVisible]=useState(false); return <><PersonalJournal onAvailable={setPersonalVisible}/>{personalVisible?<details><summary>Fictional test workspace (optional)</summary><PrivateWorkspace/></details>:<PrivateWorkspace/>}</> }
+function SignedInWorkspaces(){ const [personalVisible,setPersonalVisible]=useState<boolean|null>(null); return <><PersonalJournal onAvailable={setPersonalVisible}/>{personalVisible===false&&<p className="notice">Personal journal collection is currently unavailable for this account.</p>}</> }
 
 function App() {
   const {isSignedIn,user}=useAuth();
+  const demo=window.location.pathname==='/demo';
   const [view, setView] = useState<View>('all');
   const [records, setRecords] = useState<DemoRecord[]>([]);
   const [error, setError] = useState(false);
   const [loading, setLoading] = useState(true);
   useEffect(() => {
+    if(!demo)return;
     const abort = new AbortController();
     fetch('/api/demo/records', { signal: abort.signal, cache: 'no-store' })
       .then(res => { if (!res.ok) throw Error('Preview API unavailable'); return res.json() as Promise<Bundle>; })
@@ -166,7 +168,7 @@ function App() {
       })
       .catch(e => { if (!abort.signal.aborted) { console.error('Sample load failed', e); setError(true); setLoading(false); } });
     return () => abort.abort();
-  }, []);
+  }, [demo]);
   const conditions = records.filter((r): r is DemoCondition => r.resourceType === 'Condition');
   const obs = records.filter((r): r is DemoObservation => r.resourceType === 'Observation').sort((a,b) => a.effectiveDateTime.localeCompare(b.effectiveDateTime));
   const pain = obs.filter(r => r.valueQuantity !== undefined);
@@ -174,12 +176,17 @@ function App() {
   const latestPain = pain.at(-1)?.valueQuantity?.value;
   const latestBp = bp.at(-1)?.component?.map(c => c.valueQuantity.value).join('/');
   const filtered = obs.slice().reverse().filter(r => view === 'all' || (view === 'pain' && r.valueQuantity) || (view === 'bp' && r.component));
+  if(!demo)return <>
+    <header><a className="brand" href="/"><div className="logo" aria-hidden="true">a<span>.</span></div><div><strong>AWG</strong><small>A Wellness Guide</small></div></a><nav aria-label="Primary navigation"><a href="/#connect">Connect assistant</a><a href="/consumer-health-privacy">Privacy</a></nav><AuthControls/></header>
+    <main><section><p className="eyebrow">YOUR HEALTH, IN CONTEXT</p><h1>Your personal wellness journal.</h1><p className="sub">Track your own health observations privately, at your own pace.</p></section>
+    {isSignedIn?<><SessionStatus/><DisplayPreferencesProvider key={user?.id}><SignedInWorkspaces/></DisplayPreferencesProvider></>:<article className="card"><h2>Start your journal</h2><p>Sign in or create an account, then review your privacy choices before adding entries.</p><div className="actions"><a className="button primary" href="/sign-in">Sign in</a><a className="button" href="/sign-up">Create account</a></div></article>}
+    <footer>AWG · A Wellness Guide <span>© 2026 AWG</span><a href="/terms">Terms of Service</a><a href="/privacy">Privacy Policy</a><a href="/consumer-health-privacy">Consumer Health Data Privacy Policy</a><a href="/demo">Fictional demo</a></footer></main>
+  </>;
   return <>
     <header><a className="brand" href="/"><div className="logo" aria-hidden="true">a<span>.</span></div><div><strong>AWG</strong><small>A Wellness Guide</small></div></a><nav aria-label="Primary navigation"><a href="#overview">Overview</a><a href="#conditions">Conditions</a><a href="#timeline">Timeline</a></nav><AuthControls/></header>
     <main>
-      <p className="notice"><strong>Private health journal · Preview</strong> The public examples and test workspace use fictional data only. If personal journals are available to your account, use their separate consent and logging controls. Never enter real health information into sample tools.</p>
-      {isSignedIn&&<><SessionStatus/><DisplayPreferencesProvider key={user?.id}><SignedInWorkspaces/></DisplayPreferencesProvider></>}
-      <section id="overview"><p className="eyebrow">YOUR HEALTH, IN CONTEXT</p><h1>Your day, one record at a time.</h1><p className="sub">A quiet, personal space to understand your symptoms, measurements and care over time.</p>
+      <p className="notice"><strong>Fictional sample demo</strong> All example readings and conditions on this page are fabricated. <a href="/dashboard">Open your private journal</a> to record your own wellness observations.</p>
+      <section id="overview"><p className="eyebrow">YOUR HEALTH, IN CONTEXT</p><h1>A sample day, one record at a time.</h1><p className="sub">A quiet, personal space to understand your symptoms, measurements and care over time.</p>
         <div className="toolbar"><h2>Health overview</h2><label htmlFor="view">Tracking view</label><select id="view" value={view} onChange={e => setView(e.target.value as View)}><option value="all">All conditions</option><option value="pain">Endometriosis</option><option value="bp">Hypertension</option></select></div>
         {error && <p role="alert" className="error">Unable to load the synthetic dataset. Please refresh.</p>}
         {loading && <p role="status" className="loading">Loading sample data…</p>}

@@ -103,6 +103,26 @@ impl KeyRing {
         })
     }
 }
+/// Ephemeral, fabricated-only runtime readiness exercise. No database access,
+/// key bytes, wrapped material, or ciphertext escapes this function.
+pub async fn readiness(env: &Env) -> Result<()> {
+    let ring = KeyRing::from_env(env)?;
+    let owner = "awg-crypto-readiness-fictional";
+    let journal = "ephemeral";
+    let id = "example";
+    let time = "2026-12-31T00:00:00Z";
+    let fixture = json!({"id":id,"fixture":"fictional readiness check"});
+    let wrapped = ring.create(owner, journal).await?;
+    let key = ring.open(owner, journal, &wrapped).await?;
+    let envelope = key.seal_record(id, time, &fixture).await?;
+    if key.open_record(id, time, &envelope).await? != fixture
+        || ring.open("wrong-owner", journal, &wrapped).await.is_ok()
+        || key.open_record(id, "wrong-time", &envelope).await.is_ok()
+    {
+        return Err(fail());
+    }
+    Ok(())
+}
 fn wrap_aad(owner: &str, journal: &str, v: &str) -> Vec<u8> {
     json!(["awg-personal-dek-wrap-v1", owner, journal, v])
         .to_string()

@@ -7,7 +7,8 @@ use crate::{
 };
 use serde_json::{json, Value};
 use worker::{d1::D1Database, Env, Error, Method, Request, Result};
-const VERSION: &str = "personal-2026-12-30-v1";
+const VERSION: &str = "personal-2026-12-31-v2";
+const RESET_OUTDATED_GRANTS: &str = "UPDATE personal_assistant_grants SET can_read=0,can_write=0 WHERE owner_hash=?1 AND EXISTS(SELECT 1 FROM personal_journals WHERE owner_hash=?1 AND (policy_version<>?2 OR collection<>1))";
 const FIXTURE_TEXT: &str = "FICTIONAL AWG MCP fixture";
 const FIXTURE_TIME: &str = "2026-12-30T00:00:00Z";
 fn actor_scope(actor: &str, fixture: bool) -> String {
@@ -367,7 +368,7 @@ pub async fn web(
         {
             let _ = KeyRing::from_env(env)?;
             let n = privacy::begin(ledger, epoch, actor, "personal_collection").await?;
-            db.batch(vec![q(db,"INSERT INTO personal_journals(owner_hash,collection,policy_version) VALUES (?1,1,?2) ON CONFLICT(owner_hash) DO UPDATE SET collection=1,policy_version=excluded.policy_version WHERE deleting=0",&[&h,VERSION])?,q(db,"INSERT INTO personal_audit(owner_hash,source,operation) VALUES (?1,'web','collection.accept')",&[&h])?]).await?;
+            db.batch(vec![q(db,RESET_OUTDATED_GRANTS,&[&h,VERSION])?,q(db,"INSERT INTO personal_journals(owner_hash,collection,policy_version) VALUES (?1,1,?2) ON CONFLICT(owner_hash) DO UPDATE SET collection=1,policy_version=excluded.policy_version WHERE deleting=0",&[&h,VERSION])?,q(db,"INSERT INTO personal_audit(owner_hash,source,operation) VALUES (?1,'web','collection.accept')",&[&h])?]).await?;
             privacy::finish(db, ledger, n).await?;
             return Ok((200, gate.decorate(state(db, ledger, &h).await?)));
         }
