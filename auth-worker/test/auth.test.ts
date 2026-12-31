@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {DatabaseSync} from "node:sqlite";
+import {generateKeyPair, exportJWK, SignJWT} from "jose";
 import {getMigrations} from "better-auth/db/migration";
 import {makeAuth,pinnedClientMetadata,verifyBrowser,verifyOAuth,CHATGPT,CALLBACK} from "../src/auth.ts";
 const origin="http://localhost:8787";
 const secret="local-fictitious-test-secret-32-bytes-only";
 const digest = async(s:string)=>Buffer.from(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(s))).toString("base64url");
-test("verified email, live sessions, locked public-client discovery, and MCP PKCE",async()=>{
+test("verified email, live sessions, pinned signed client discovery, and MCP PKCE",async()=>{
  const db=new DatabaseSync(":memory:");
+ const {publicKey,privateKey}=await generateKeyPair("RS256");
+ const jwk={...await exportJWK(publicKey),kid:"fixture-rsa",alg:"RS256",use:"sig"};
+ const tokenUrl=origin+"/api/auth/oauth2/token";
+ const assertion=()=>new SignJWT({}).setProtectedHeader({alg:"RS256",kid:jwk.kid}).setIssuer(CHATGPT).setSubject(CHATGPT).setAudience(tokenUrl).setIssuedAt().setExpirationTime("2m").setJti(crypto.randomUUID()).sign(privateKey);
  const deliveries: {email:string;kind:string;url:string}[]=[];
- const auth=makeAuth({origin,secret,database:db,deliver:async(email,kind,url)=>{deliveries.push({email,kind,url});}});
+ const auth=makeAuth({origin,secret,database:db,clientJwks:{keys:[jwk]},deliver:async(email,kind,url)=>{deliveries.push({email,kind,url});}});
  const migrations=await getMigrations(auth.options);
  assert.equal(migrations.unsafeChanges.length,0);
  await migrations.runMigrations();
@@ -52,7 +57,12 @@ test("verified email, live sessions, locked public-client discovery, and MCP PKC
  const result=await consent.json() as {url:string};
  const callback=new URL(result.url);assert.equal(callback.origin,"https://chatgpt.com");assert.equal(callback.pathname,"/connector_platform_oauth_redirect");
  const code=callback.searchParams.get("code");assert.ok(code);
- const exchange=await auth.handler(new Request(origin+"/api/auth/oauth2/token",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({grant_type:"authorization_code",client_id:CHATGPT,code,code_verifier:verifier,redirect_uri:CALLBACK,resource:origin+"/mcp/journal"})}));
+ const tokenForm={grant_type:"authorization_code",client_id:CHATGPT,code,code_verifier:verifier,redirect_uri:CALLBACK,resource:origin+"/mcp/journal"};
+ const redeem=(extra:Record<string,string>)=>auth.handler(new Request(tokenUrl,{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({...tokenForm,...extra})}));
+ const unsigned=await redeem({}); assert.notEqual(unsigned.status,200);
+ const fake=await assertion(); const bad=await redeem({client_assertion_type:"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",client_assertion:fake.slice(0,-4)+"aaaa"});assert.notEqual(bad.status,200);
+ const validAssertion=await assertion();
+ const exchange=await redeem({client_assertion_type:"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",client_assertion:validAssertion});
  assert.equal(exchange.status,200,await exchange.clone().text());
  const tokens=await exchange.json() as {access_token:string;id_token:string;refresh_token:string};
  assert.ok(tokens.access_token&&tokens.refresh_token);
@@ -61,5 +71,12 @@ test("verified email, live sessions, locked public-client discovery, and MCP PKC
  assert.equal(await verifyOAuth(auth,tokens.id_token,origin,"/mcp/journal"),null);
  assert.equal(await verifyOAuth(auth,tokens.access_token.slice(0,-3)+"bad",origin,"/mcp/journal"),null);
  assert.equal(await verifyOAuth(auth,"not-a-real-token",origin,"/mcp/journal"),null);
+ const refresh=(clientAssertion:string)=>auth.handler(new Request(tokenUrl,{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({grant_type:"refresh_token",client_id:CHATGPT,refresh_token:tokens.refresh_token,resource:origin+"/mcp/journal",client_assertion_type:"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",client_assertion:clientAssertion})}));
+ assert.notEqual((await refresh(validAssertion)).status,200,"client assertion replay must fail");
+ const refreshed=await refresh(await assertion());assert.equal(refreshed.status,200,await refreshed.clone().text());
+ const newTokens=await refreshed.json() as {access_token:string;refresh_token:string};
+ assert.ok(newTokens.refresh_token&&newTokens.refresh_token!==tokens.refresh_token);
+ assert.equal((await verifyOAuth(auth,newTokens.access_token,origin,"/mcp/journal"))?.sub,actor!.sub);
+ assert.equal(await verifyOAuth(auth,newTokens.access_token,origin,"/mcp"),null);
  db.close();
 });

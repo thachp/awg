@@ -1,6 +1,7 @@
 import {Miniflare,convertV4MiniflareOptions} from "miniflare";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
+import {importJWK,SignJWT} from "jose";
 const origin="https://awg.dev";
 const root=process.env.AWG_STACK_DIR??"/tmp/awg-auth-stack";
 const key=Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
@@ -50,7 +51,13 @@ try{
  assert.equal((await (await get("/api/assistant-onboarding",cookie)).json()).ready,true);
  const consent=await post("/api/auth/oauth2/consent",{accept:true,oauth_query:loc.search.slice(1)},cookie);assert.equal(consent.status,200,await consent.clone().text());
  const callback=new URL((await consent.json()).url);assert.equal(callback.origin,"https://chatgpt.com");const code=callback.searchParams.get("code");assert.ok(code);
- const exchange=await mf.dispatchFetch(origin+"/api/auth/oauth2/token",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({grant_type:"authorization_code",client_id:client,code,code_verifier:verifier,redirect_uri:cb,resource:origin+"/mcp/journal"})});
+ const fixture=JSON.parse(await readFile(root+"/client-test-fixture.json","utf8"));
+ const tokenUrl=origin+"/api/auth/oauth2/token"; const signKey=await importJWK(fixture.privateJwk,"RS256");
+ const signedAssertion=()=>new SignJWT({}).setProtectedHeader({alg:"RS256",kid:fixture.kid}).setIssuer(client).setSubject(client).setAudience(tokenUrl).setIssuedAt().setExpirationTime("2m").setJti(crypto.randomUUID()).sign(signKey);
+ const redeem=(extra)=>mf.dispatchFetch(tokenUrl,{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({grant_type:"authorization_code",client_id:client,code,code_verifier:verifier,redirect_uri:cb,resource:origin+"/mcp/journal",...extra})});
+ assert.notEqual((await redeem({})).status,200);
+ const clientAssertion=await signedAssertion();
+ const exchange=await redeem({client_assertion_type:"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",client_assertion:clientAssertion});
  assert.equal(exchange.status,200,await exchange.clone().text());const tokens=await exchange.json();
  const tool=(path,token,method,params)=>mf.dispatchFetch(origin+path,{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+token},body:JSON.stringify({jsonrpc:"2.0",id:1,method,params})});
  const listed=await tool("/mcp/journal",tokens.access_token,"tools/list",{});assert.equal(listed.status,200,await listed.clone().text());assert.equal((await listed.json()).result.tools.length,15);
