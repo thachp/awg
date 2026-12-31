@@ -278,6 +278,11 @@ mod runtime {
         r.headers_mut().set("Retry-After", "60")?;
         Ok(r)
     }
+    fn is_personal_fixture(env: &Env) -> bool {
+        env.var("AWG_PERSONAL_MODE")
+            .ok()
+            .is_some_and(|x| x.to_string() == "test")
+    }
     fn personal_enabled(env: &Env, actor: &str) -> bool {
         let mode = env
             .var("AWG_PERSONAL_MODE")
@@ -379,7 +384,14 @@ mod runtime {
                         );
                     }
                     let outcome = if path == "/api/personal" {
-                        crate::personal::web(&mut req, &db, &ledger, actor).await
+                        crate::personal::web(
+                            &mut req,
+                            &db,
+                            &ledger,
+                            actor,
+                            is_personal_fixture(&env),
+                        )
+                        .await
                     } else {
                         storage::web(&mut req, &db, &ledger, actor).await
                     };
@@ -488,27 +500,48 @@ mod runtime {
                         input["params"]["name"].as_str(),
                         Some("get_my_personal_records" | "log_my_personal_record")
                     );
-                let outcome = if personal_call {
+                // MCP notifications never execute tools or need workspace access. Discovery is
+                // protocol metadata, not a patient-data operation; deleting a fictional workspace
+                // must not disable the separately consented personal journal handshake.
+                let outcome = if input.get("id").is_none() {
+                    Ok(None)
+                } else if personal_call {
                     if !personal_on {
                         Ok(Some(
                             json!({"jsonrpc":"2.0","id":input["id"],"result":{"content":[{"type":"text","text":"Personal journal is not available"}],"isError":true}}),
                         ))
                     } else {
-                        crate::personal::mcp(&db, &ledger, &identity, &input).await
+                        crate::personal::mcp(
+                            &db,
+                            &ledger,
+                            &identity,
+                            &input,
+                            is_personal_fixture(&env),
+                        )
+                        .await
                     }
-                } else if personal_on
-                    && matches!(input["method"].as_str(), Some("initialize" | "tools/list"))
-                {
+                } else if matches!(
+                    input["method"].as_str(),
+                    Some("initialize" | "tools/list" | "ping")
+                ) {
                     let mut result = storage::mcp(&db, &identity, &input).await?;
                     if let Some(v) = result.as_mut() {
-                        if input["method"] == "initialize" && v.get("result").is_some() {
-                            v["result"]["instructions"]=json!("Personal journal and fictional test tools are separate. Only log personal data using explicit personal tools, for the consenting account owner, after separate ChatGPT approval. Never submit real data to fictional tools. Do not infer clinical facts.");
+                        if personal_on
+                            && input["method"] == "initialize"
+                            && v.get("result").is_some()
+                        {
+                            v["result"]["instructions"] = json!(if is_personal_fixture(&env) {
+                                "All tools in this integration test use fictional records only. Never enter real health information. The personal integration fixture is isolated from the future personal journal."
+                            } else {
+                                "Personal journal and fictional test tools are separate. Only log personal data using explicit personal tools, for the consenting account owner, after separate ChatGPT approval. Never submit real data to fictional tools. Do not infer clinical facts."
+                            });
                         }
-                        if input["method"] == "tools/list"
+                        if personal_on
+                            && input["method"] == "tools/list"
                             && identity["client_id"] == "https://chatgpt.com/oauth/client.json"
                         {
                             if let Some(tools) = v["result"]["tools"].as_array_mut() {
-                                tools.extend(crate::personal::tools());
+                                tools.extend(crate::personal::tools(is_personal_fixture(&env)));
                             }
                         }
                     }
@@ -516,6 +549,17 @@ mod runtime {
                 } else {
                     storage::private_mcp(&db, &ledger, &identity, &input).await
                 };
+                if personal_on && is_personal_fixture(&env) {
+                    if let Ok(ref v) = outcome {
+                        let _ = crate::personal::trace_fixture_discovery(
+                            &db,
+                            actor,
+                            input["method"].as_str().unwrap_or(""),
+                            v,
+                        )
+                        .await;
+                    }
+                }
                 return match outcome {
                     Ok(Some(v)) => response(&v.to_string(), "application/json", 200),
                     Ok(None) => Ok(Response::empty()?.with_status(202)),
