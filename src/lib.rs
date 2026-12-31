@@ -98,6 +98,12 @@ pub fn sample_bundle() -> Value {
     json!({"resourceType":"Bundle","type":"collection","entry":records.into_iter().map(|r| json!({"resource":r})).collect::<Vec<_>>()})
 }
 
+/// Only tool calls can reach a patient-data permission gate; unsupported protocol
+/// negotiation methods must be answered with JSON-RPC method errors, not chart results.
+fn is_journal_tool_call(input: &Value) -> bool {
+    input["method"] == "tools/call"
+}
+
 /// Stateless JSON response MCP preview for a fixed, fictional dataset.
 /// Supports the 2025-era initialize handshake. No patient arguments or writes.
 pub fn demo_rpc(input: &Value) -> Option<Value> {
@@ -569,10 +575,12 @@ mod runtime {
                         )
                         .await
                     }
-                } else if matches!(
-                    input["method"].as_str(),
-                    Some("initialize" | "tools/list" | "ping")
-                ) {
+                } else if !is_journal_tool_call(&input) {
+                    // Negotiation and unsupported protocol requests are not patient-data operations.
+                    // In particular a speculative server/discover request must return JSON-RPC
+                    // Method not found, so the client can fall back to initialize/tools/list.
+                    // A deleted workspace must not replace that protocol error with a tool result.
+
                     let mut result = storage::mcp(&db, &identity, &input).await?;
                     if let Some(v) = result.as_mut() {
                         if personal_on
@@ -688,6 +696,24 @@ mod tests {
         let args=demo_rpc(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_demo_records","arguments":{"patientId":"other"}}})).unwrap();
         assert!(args.get("error").is_some());
         assert!(demo_rpc(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
+    }
+    #[test]
+    fn workspace_deletion_cannot_intercept_protocol_negotiation() {
+        for method in [
+            "server/discover",
+            "resources/list",
+            "prompts/list",
+            "unknown",
+        ] {
+            let input = json!({"jsonrpc":"2.0","id":7,"method":method});
+            assert!(!is_journal_tool_call(&input));
+            let result = demo_rpc(&input).unwrap();
+            assert_eq!(result["id"], 7);
+            assert_eq!(result["error"]["code"], -32601);
+        }
+        assert!(is_journal_tool_call(
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call"})
+        ));
     }
     #[test]
     fn sample_only() {
