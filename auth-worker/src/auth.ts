@@ -76,6 +76,7 @@ export async function verifyOAuth(auth: Auth, token: string, origin: string, pat
       requiredClaims:["iss","aud","sub","exp","iat","client_id","scope"]
     });
     if (protectedHeader.typ !== "at+jwt" || !validNewActor(payload.sub) ||
+      (payload.aud !== origin+path && !(Array.isArray(payload.aud)&&payload.aud.includes(origin+path)&&payload.aud.every(a=>a===origin+path||a===origin+"/api/auth/oauth2/userinfo"))) ||
       payload.client_id !== CHATGPT || typeof payload.scope !== "string" || !payload.scope.split(" ").includes("openid")) return null;
     return {sub:payload.sub,client_id:CHATGPT,scope:payload.scope};
   } catch {return null;}

@@ -15,6 +15,8 @@ function authFor(env:Env) {
 // have workers.dev access or a public host/route. Do not expose arbitrary DB IDs.
 async function mapIdentity(env:Env, identity:Identity|null){
   if (!identity || !validNewActor(identity.sub)) return null;
+  const account=await env.AUTH_DB.prepare('SELECT "emailVerified" AS verified FROM "user" WHERE id=?1').bind(identity.sub).first<{verified:number}>();
+  if (!account || account.verified !== 1) return null;
   const map=await env.AUTH_DB.prepare("SELECT actor FROM awg_identity_map WHERE better_auth_id=?1").bind(identity.sub).first<{actor:string}>();
   if (map && /^user_[A-Za-z0-9_]{1,123}$/.test(map.actor)) return {...identity,sub:map.actor};
   if (env.AUTH_ALLOW_NEW_ACCOUNTS==="true") return identity;
