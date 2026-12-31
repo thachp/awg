@@ -1,5 +1,19 @@
 # Real personal wellness data: release decision (Dec 31, 2026)
 
+**Current status — Dec 31, 2026 (Better Auth signed OAuth repair):** web and MCP real-data gates are OFF. The development site remains deployed and works with fabricated records only. The earlier review below is retained as a historical gap analysis; the current status here supersedes old references to Clerk, combined flags and missing configuration.
+
+| Area | Current evidence / remaining gate |
+| --- | --- |
+| Auth and consent | Better Auth Google, verified email/password reset, separate explicit collection/sharing, preferences, actual ChatGPT signed client authentication, 15 fictional tools discovered and automatic token renewal passed. Passkey registration challenge works; device enrollment is user-controlled. |
+| Record security | Hosted disposable encrypted fixture read/write/retry, revocation, purge and zero active wrapped keys verified. Both real-data flags independently gate access; source and local Worker tests verify owner rights while paused. |
+| Isolation and restore | Added disposable two-account local Worker/D1 signed-OAuth test. Restoring prior encrypted records, wrapped DEK and old grant with an old epoch was rejected; even when a test operator artificially aligned the epoch, the independent deletion tombstone denied restored data. This local simulation is not a hosted Time Travel or key-escrow certification. Repeat with isolated hosted production-shaped databases and prove current auth/ledger preservation. |
+| Dependencies | Auth and web runtime npm audit zero vulnerabilities at check. Development-only ws alerts resolved with patched 8.23.4 override; re-run current Rust/advisory review before launch. |
+| Key and backup operations | Document and independently verify restricted recovery/escrow and key continuity; no production key exported/regenerated. January 31, 2027 backup-window follow-up remains, not blanket physical erasure proof. |
+| Privacy and customer rights | Final independent legal/vendor review, publish truthful current collection notice, verify deletion/recipient notice/appeal and incident-response workflows. Owner's earlier review was of a draft. |
+| Real web activation | Separate explicit release decision after above common gates and a hosted fabricated web-only/paused/deleted account test. |
+| Real MCP activation | Separate from web; confirm current AI-provider rules, retention and downstream rights before sharing real records. Native ChatGPT authenticated transport works; no permission was granted or fictional workspace recreated for the actual user during the reconnect test. |
+| Public directory | Separate publication decision and policy review; not needed for a private connector. |
+
 **Status: do not activate real collection on the current build.** The fixed fictional personal-record MCP write/read, grant revocation and active deletion passed on the old Clerk path. That is substantial evidence, not approval to process actual data, and not evidence of the Better Auth path. This is a release checklist, not a legal opinion or certification.
 
 Scope: OM.NETWORK LLC, U.S. adults recording their own consumer wellness observations; no clinic, insurer, EHR, other person's records, minors, clinician monitoring, diagnosis, medical advice, or HIPAA-regulated PHI. No provider integrations, health-data sale, advertising or broad app directory launch. Do not purchase enterprise plans automatically.

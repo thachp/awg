@@ -5,10 +5,10 @@ import {importJWK,SignJWT} from "jose";
 const origin="https://awg.dev";
 const root=process.env.AWG_STACK_DIR??"/tmp/awg-auth-stack";
 const key=Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
-const actor="user_local_fixture";
+const actor="user_local_fixture",otherActor="user_local_fixture_other";
 const mf=new Miniflare(convertV4MiniflareOptions({rootPath:root,workers:[
-{name:"awg",modules:[{type:"ESModule",path:"awg/index.js"},{type:"CompiledWasm",path:"awg/index_bg.wasm"}],compatibilityDate:"2026-12-30",d1Databases:{AWG_DB:"local-awesome-fictional-db",AWG_PRIVACY:"local-private-ledger"},serviceBindings:{AWG_AUTH:"auth",AWG_AUTH_VERIFY:{name:"auth",entrypoint:"VerifyIdentity"}},bindings:{AWG_PERSONAL_MODE:"test",AWG_PERSONAL_TEST_OWNERS:actor,AWG_PERSONAL_KEK_RING:JSON.stringify({active:"local1",keys:{local1:key}})},ratelimits:{AWG_RATE:{namespace_id:"42",simple:{limit:120,period:60}}}},
-{name:"auth",modules:true,scriptPath:"auth/worker.js",compatibilityDate:"2026-12-30",compatibilityFlags:["nodejs_compat"],d1Databases:{AUTH_DB:"local-auth-db"},bindings:{AUTH_ORIGIN:origin,BETTER_AUTH_SECRET:"fictional-stack-test-secret-at-least-32-bytes-only",AUTH_ALLOW_NEW_ACCOUNTS:"true",AUTH_FROM:"auth@example.invalid"},email:{send_email:[{name:"AUTH_EMAIL",allowed_destination_addresses:["fixture@example.invalid"],allowed_sender_addresses:["auth@example.invalid"]}]}}
+{name:"awg",modules:[{type:"ESModule",path:"awg/index.js"},{type:"CompiledWasm",path:"awg/index_bg.wasm"}],compatibilityDate:"2026-12-30",d1Databases:{AWG_DB:"local-awesome-fictional-db",AWG_PRIVACY:"local-private-ledger"},serviceBindings:{AWG_AUTH:"auth",AWG_AUTH_VERIFY:{name:"auth",entrypoint:"VerifyIdentity"}},bindings:{AWG_PERSONAL_MODE:"test",AWG_PERSONAL_TEST_OWNERS:actor+","+otherActor,AWG_PERSONAL_KEK_RING:JSON.stringify({active:"local1",keys:{local1:key}})},ratelimits:{AWG_RATE:{namespace_id:"42",simple:{limit:120,period:60}}}},
+{name:"auth",modules:true,scriptPath:"auth/worker.js",compatibilityDate:"2026-12-30",compatibilityFlags:["nodejs_compat"],d1Databases:{AUTH_DB:"local-auth-db"},bindings:{AUTH_ORIGIN:origin,BETTER_AUTH_SECRET:"fictional-stack-test-secret-at-least-32-bytes-only",AUTH_ALLOW_NEW_ACCOUNTS:"true",AUTH_FROM:"auth@example.invalid"},email:{send_email:[{name:"AUTH_EMAIL",allowed_destination_addresses:["fixture@example.invalid","other-fixture@example.invalid"],allowed_sender_addresses:["auth@example.invalid"]}]}}
 ]}));
 try{
  for(const [binding,worker,sql] of [["AWG_DB","awg","primary"],["AWG_PRIVACY","awg","ledger"],["AUTH_DB","auth","auth"]]){
@@ -77,9 +77,52 @@ try{
  const primary=await mf.getD1Database("AWG_DB","awg");
  const stored=await primary.prepare("SELECT kind, resource_json, request_hash FROM personal_records").first();assert.equal(stored.kind,"encrypted");assert.doesNotMatch(stored.resource_json,/FICTIONAL AWG MCP fixture/);assert.equal(JSON.parse(stored.resource_json).schema,"awg-personal-a256gcm-v1");assert.equal(stored.request_hash.length,43);
  assert.equal((await primary.prepare("SELECT COUNT(*) n FROM personal_journal_keys").first()).n,1);
+ // A second independently signed-in, verified fixture must not see the first
+ // owner's encrypted data. All addresses, credentials and values are fabricated
+ // local Miniflare fixtures, not actual accounts or email deliveries.
+ const secondAccount={name:"Fictional Other",email:"other-fixture@example.invalid",password:"fictional-other-password-1234"};
+ const secondSignup=await post("/api/auth/sign-up/email",secondAccount);assert.equal(secondSignup.status,200,await secondSignup.clone().text());
+ const otherUser=await db.prepare('SELECT id FROM "user" WHERE email=?').bind(secondAccount.email).first();
+ await db.prepare('UPDATE "user" SET emailVerified=1 WHERE id=?').bind(otherUser.id).run();
+ const secondLogin=await post("/api/auth/sign-in/email",{email:secondAccount.email,password:secondAccount.password});assert.equal(secondLogin.status,200);
+ const otherCookie=secondLogin.headers.getSetCookie().map(x=>x.split(";")[0]).join("; ");
+ await db.prepare("INSERT INTO awg_identity_map (better_auth_id,actor) VALUES (?,?)").bind(otherUser.id,otherActor).run();
+ const secondState=await get("/api/personal",otherCookie);assert.equal(secondState.status,200);assert.equal((await secondState.json()).hasJournal,false);
+ assert.equal((await post("/api/personal",{action:"accept_collection",policyVersion:st.policyVersion,adultSelf:true,usResident:false},otherCookie)).status,200);
+ const secondRead=await get("/api/personal",otherCookie);assert.equal(secondRead.status,200);assert.doesNotMatch(await secondRead.text(),/FICTIONAL AWG MCP fixture/);
+ const firstRead=await get("/api/personal",cookie);assert.match(await firstRead.text(),/FICTIONAL AWG MCP fixture/);
+ const original=await primary.prepare("SELECT owner_hash FROM personal_records").first();
+ assert.equal((await primary.prepare("SELECT COUNT(*) n FROM personal_journals").first()).n,2);
+ const secondDelete=await post("/api/personal",{action:"delete",confirm:"DELETE PERSONAL JOURNAL"},otherCookie);assert.equal(secondDelete.status,200);
+ assert.equal((await primary.prepare("SELECT COUNT(*) n FROM personal_records").first()).n,1);
+ // Capture a fabricated old primary snapshot with the still-approved grant,
+ // encrypted record and wrapped DEK; never snapshot the independent ledger.
+ const tables=["personal_journals","personal_assistant_grants","personal_journal_keys","personal_records"];
+ const oldRows={};for(const t of tables)oldRows[t]=(await primary.prepare("SELECT * FROM "+t+" WHERE owner_hash=?").bind(original.owner_hash).all()).results;
+ const oldEpoch=(await primary.prepare("SELECT epoch FROM privacy_epoch WHERE singleton=1").first()).epoch;
  const revoke=await post("/api/personal",{action:"set_assistant",policyVersion:st.policyVersion,read:false,write:false},cookie);assert.equal(revoke.status,200,await revoke.clone().text());
  const denied=await tool("/mcp/journal",tokens.access_token,"tools/call",{name:"get_my_personal_records",arguments:{}});assert.equal((await denied.json()).result.isError,true);
  const deletion=await post("/api/personal",{action:"delete",confirm:"DELETE PERSONAL JOURNAL"},cookie);assert.equal(deletion.status,200,await deletion.clone().text());
  for(const table of ["personal_records","personal_journals","personal_journal_keys","personal_assistant_grants"])assert.equal((await primary.prepare("SELECT COUNT(*) n FROM "+table).first()).n,0,table);
- console.log("PASS: combined Rust/auth Worker D1 bindings, cookie verification, preferences, hostile origin, full MCP PKCE, encrypted fictional read/write, revocation and deletion; real collection off");
+ // Simulate restoring an older personal-data database in a disposable local
+ // instance. Even if the old ciphertext + wrapped DEK + grant return AND a
+ // still-valid old auth session/token exists, current independent deletion
+ // authority must prevent reads or writes. This does not modify remote D1.
+ const ledger=await mf.getD1Database("AWG_PRIVACY","awg");
+ const currentEpoch=(await ledger.prepare("SELECT epoch FROM authority WHERE singleton=1").first()).epoch;assert.ok(currentEpoch>oldEpoch);
+ assert.equal((await ledger.prepare("SELECT COUNT(*) n FROM personal_deletions WHERE owner_hash=? AND active_purged_at IS NOT NULL").bind(original.owner_hash).first()).n,1);
+ for(const t of tables){for(const row of oldRows[t]){const columns=Object.keys(row);await primary.prepare("INSERT INTO "+t+" ("+columns.join(",")+") VALUES ("+columns.map(()=>"?").join(",")+")").bind(...Object.values(row)).run();}}
+ await primary.prepare("UPDATE privacy_epoch SET epoch=? WHERE singleton=1").bind(oldEpoch).run();
+ assert.equal((await primary.prepare("SELECT COUNT(*) n FROM personal_records").first()).n,1);
+ assert.equal((await primary.prepare("SELECT COUNT(*) n FROM personal_journal_keys").first()).n,1);
+ const restoredRead=await get("/api/personal",cookie);assert.equal(restoredRead.status,503);assert.doesNotMatch(await restoredRead.text(),/FICTIONAL AWG MCP fixture/);
+ const restoredMcp=await tool("/mcp/journal",tokens.access_token,"tools/call",{name:"get_my_personal_records",arguments:{}});const blockedBody=await restoredMcp.text();assert.doesNotMatch(blockedBody,/FICTIONAL AWG MCP fixture/);assert.ok(restoredMcp.status>=400||JSON.parse(blockedBody).result?.isError===true);
+ const restoredWrite=await tool("/mcp/journal",tokens.access_token,"tools/call",{name:"log_my_personal_record",arguments:{...params.arguments,idempotencyKey:crypto.randomUUID()}});const deniedWrite=await restoredWrite.text();assert.ok(restoredWrite.status>=400||JSON.parse(deniedWrite).result?.isError===true);
+ assert.equal((await primary.prepare("SELECT COUNT(*) n FROM personal_records").first()).n,1);
+ // Defense in depth: even if an operator erroneously matches the epoch in
+ // this throwaway snapshot, the authoritative tombstone still blocks payloads.
+ await primary.prepare("UPDATE privacy_epoch SET epoch=? WHERE singleton=1").bind(currentEpoch).run();
+ const tombstoneState=await get("/api/personal",cookie);assert.equal(tombstoneState.status,200);const tombstoneBody=await tombstoneState.text();assert.equal(JSON.parse(tombstoneBody).deleted,true);assert.doesNotMatch(tombstoneBody,/FICTIONAL AWG MCP fixture/);
+ const tombstoneRead=await tool("/mcp/journal",tokens.access_token,"tools/call",{name:"get_my_personal_records",arguments:{}});const tombstoneMcp=await tombstoneRead.text();assert.doesNotMatch(tombstoneMcp,/FICTIONAL AWG MCP fixture/);assert.ok(tombstoneRead.status>=400||JSON.parse(tombstoneMcp).result?.isError===true);
+ console.log("PASS: signed OAuth, two-account separation, encrypted fictional read/write, revocation, deletion, and restored ciphertext/DEK/old grants blocked by independent authority");
 }finally{await mf.dispose()}
