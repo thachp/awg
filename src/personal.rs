@@ -200,15 +200,27 @@ pub async fn web(
     db: &D1Database,
     ledger: &D1Database,
     actor: &str,
-    fixture: bool,
+    gate: crate::personal_gate::PersonalGate,
 ) -> Result<(u16, Value)> {
+    let epoch = privacy::ready(db, ledger).await?;
+    // An accidentally allowlisted real owner must retain their real rights, not
+    // have them obscured by a synthetic integration fixture.
+    let gate = if gate.fixture {
+        gate.preserve_real_rights(&state(db, ledger, &privacy::owner_hash(actor)).await?)
+    } else {
+        gate
+    };
+    let fixture = gate.fixture;
     let scoped = actor_scope(actor, fixture);
     let actor = scoped.as_str();
     let h = privacy::owner_hash(actor);
-    let epoch = privacy::ready(db, ledger).await?;
+    let first_state = state(db, ledger, &h).await?;
+    if !gate.web_visible(&first_state) {
+        privacy::unchanged(db, ledger, epoch).await?;
+        return Ok((404, error("Personal journal is not available")));
+    }
     if req.method() == Method::Get {
-        let mut v = state(db, ledger, &h).await?;
-        v["testMode"] = json!(fixture);
+        let mut v = gate.decorate(first_state);
         if v["hasJournal"] == true {
             v["page"] = page(db, &h, None, 0, false).await?;
         }
@@ -235,6 +247,10 @@ pub async fn web(
         privacy::unchanged(db, ledger, epoch).await?;
         return Ok((403, error("Personal journal deletion requested")));
     }
+    if !gate.web_action(&v) {
+        privacy::unchanged(db, ledger, epoch).await?;
+        return Ok((403, error("Personal journal action is unavailable while collection or ChatGPT access is paused")));
+    }
     let action = v["action"].as_str().unwrap_or("");
     let outcome;
     match action {
@@ -246,7 +262,7 @@ pub async fn web(
             let n = privacy::begin(ledger, epoch, actor, "personal_collection").await?;
             db.batch(vec![q(db,"INSERT INTO personal_journals(owner_hash,collection,policy_version) VALUES (?1,1,?2) ON CONFLICT(owner_hash) DO UPDATE SET collection=1,policy_version=excluded.policy_version WHERE deleting=0",&[&h,VERSION])?,q(db,"INSERT INTO personal_audit(owner_hash,source,operation) VALUES (?1,'web','collection.accept')",&[&h])?]).await?;
             privacy::finish(db, ledger, n).await?;
-            return Ok((200, state(db, ledger, &h).await?));
+            return Ok((200, gate.decorate(state(db, ledger, &h).await?)));
         }
         "withdraw_collection" => {
             if state(db, ledger, &h).await?["hasJournal"] != true {
@@ -255,7 +271,7 @@ pub async fn web(
             let n = privacy::begin(ledger, epoch, actor, "personal_withdraw").await?;
             db.batch(vec![q(db,"UPDATE personal_journals SET collection=0 WHERE owner_hash=?1",&[&h])?,q(db,"UPDATE personal_assistant_grants SET can_read=0,can_write=0 WHERE owner_hash=?1",&[&h])?,q(db,"INSERT INTO personal_audit(owner_hash,source,operation) VALUES (?1,'web','collection.withdraw')",&[&h])?]).await?;
             privacy::finish(db, ledger, n).await?;
-            return Ok((200, state(db, ledger, &h).await?));
+            return Ok((200, gate.decorate(state(db, ledger, &h).await?)));
         }
         "set_assistant"
             if v["read"].is_boolean()
@@ -280,7 +296,7 @@ pub async fn web(
             let ws = if write { "1" } else { "0" };
             db.batch(vec![q(db,"INSERT INTO personal_assistant_grants(owner_hash,client_id,can_read,can_write) VALUES (?1,?2,CAST(?3 AS INTEGER),CAST(?4 AS INTEGER)) ON CONFLICT(owner_hash,client_id) DO UPDATE SET can_read=excluded.can_read,can_write=excluded.can_write",&[&h,CHATGPT,rs,ws])?,q(db,"INSERT INTO personal_audit(owner_hash,source,operation,recipient_ref) VALUES (?1,'web',?2,?3)",&[&h,if read||write{"assistant.approve"}else{"assistant.revoke"},CHATGPT])?]).await?;
             privacy::finish(db, ledger, n).await?;
-            return Ok((200, state(db, ledger, &h).await?));
+            return Ok((200, gate.decorate(state(db, ledger, &h).await?)));
         }
         "log" => outcome = log(db, &h, None, &v["entry"], fixture).await?,
         "list" | "export" => {
@@ -374,7 +390,7 @@ pub async fn web(
             }
             ledger.batch(vec![q(ledger,"UPDATE personal_deletions SET active_purged_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE owner_hash=?1 AND active_purged_at IS NULL",&[&h])?,q(ledger,"INSERT INTO personal_deletion_followups(owner_hash,recipient,due_at) VALUES (?1,'cloudflare-backup',strftime('%Y-%m-%dT%H:%M:%fZ','now','+31 days'))",&[&h])?]).await?;
             privacy::finish(db, ledger, n).await?;
-            return Ok((200, state(db, ledger, &h).await?));
+            return Ok((200, gate.decorate(state(db, ledger, &h).await?)));
         }
         _ => return Ok((400, error("Unknown personal journal action"))),
     }

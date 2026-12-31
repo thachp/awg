@@ -7,6 +7,7 @@ mod auth;
 mod controls;
 #[cfg(target_arch = "wasm32")]
 mod personal;
+mod personal_gate;
 mod personal_model;
 mod preferences;
 #[cfg(target_arch = "wasm32")]
@@ -285,23 +286,22 @@ mod runtime {
         r.headers_mut().set("Retry-After", "60")?;
         Ok(r)
     }
-    fn is_personal_fixture(env: &Env) -> bool {
-        env.var("AWG_PERSONAL_MODE")
-            .ok()
-            .is_some_and(|x| x.to_string() == "test")
-    }
-    fn personal_enabled(env: &Env, actor: &str) -> bool {
+    fn personal_gate(env: &Env, actor: &str) -> crate::personal_gate::PersonalGate {
         let mode = env
             .var("AWG_PERSONAL_MODE")
             .ok()
             .map(|x| x.to_string())
             .unwrap_or_default();
-        mode == "enabled"
-            || (mode == "test"
-                && env
-                    .var("AWG_PERSONAL_TEST_OWNERS")
-                    .ok()
-                    .is_some_and(|v| v.to_string().split(',').any(|id| id == actor)))
+        let mcp_mode = env
+            .var("AWG_PERSONAL_MCP_MODE")
+            .ok()
+            .map(|x| x.to_string())
+            .unwrap_or_default();
+        let fixture_owner = env
+            .var("AWG_PERSONAL_TEST_OWNERS")
+            .ok()
+            .is_some_and(|v| v.to_string().split(',').any(|id| id == actor));
+        crate::personal_gate::PersonalGate::new(&mode, &mcp_mode, fixture_owner)
     }
     #[event(fetch)]
     pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
@@ -446,20 +446,13 @@ mod runtime {
                     }
                     let db = env.d1("AWG_DB")?;
                     let ledger = env.d1("AWG_PRIVACY")?;
-                    if path == "/api/personal" && !personal_enabled(&env, actor) {
-                        return response(
-                            "{\"error\":\"Personal journal is not available\"}",
-                            "application/json",
-                            404,
-                        );
-                    }
                     let outcome = if path == "/api/personal" {
                         crate::personal::web(
                             &mut req,
                             &db,
                             &ledger,
                             actor,
-                            is_personal_fixture(&env),
+                            personal_gate(&env, actor),
                         )
                         .await
                     } else {
@@ -589,7 +582,8 @@ mod runtime {
                 }
                 let db = env.d1("AWG_DB")?;
                 let ledger = env.d1("AWG_PRIVACY")?;
-                let personal_on = personal_enabled(&env, actor);
+                let gate = personal_gate(&env, actor);
+                let personal_on = gate.mcp;
                 let personal_call = input["method"] == "tools/call"
                     && matches!(
                         input["params"]["name"].as_str(),
@@ -606,14 +600,7 @@ mod runtime {
                             json!({"jsonrpc":"2.0","id":input["id"],"result":{"content":[{"type":"text","text":"Personal journal is not available"}],"isError":true}}),
                         ))
                     } else {
-                        crate::personal::mcp(
-                            &db,
-                            &ledger,
-                            &identity,
-                            &input,
-                            is_personal_fixture(&env),
-                        )
-                        .await
+                        crate::personal::mcp(&db, &ledger, &identity, &input, gate.fixture).await
                     }
                 } else if !is_journal_tool_call(&input) {
                     // Negotiation and unsupported protocol requests are not patient-data operations.
@@ -627,7 +614,7 @@ mod runtime {
                             && input["method"] == "initialize"
                             && v.get("result").is_some()
                         {
-                            v["result"]["instructions"] = json!(if is_personal_fixture(&env) {
+                            v["result"]["instructions"] = json!(if gate.fixture {
                                 "All tools in this integration test use fictional records only. Never enter real health information. The personal integration fixture is isolated from the future personal journal."
                             } else {
                                 "Personal journal and fictional test tools are separate. Only log personal data using explicit personal tools, for the consenting account owner, after separate ChatGPT approval. Never submit real data to fictional tools. Do not infer clinical facts."
@@ -638,7 +625,7 @@ mod runtime {
                             && identity["client_id"] == "https://chatgpt.com/oauth/client.json"
                         {
                             if let Some(tools) = v["result"]["tools"].as_array_mut() {
-                                tools.extend(crate::personal::tools(is_personal_fixture(&env)));
+                                tools.extend(crate::personal::tools(gate.fixture));
                             }
                         }
                     }
@@ -646,7 +633,7 @@ mod runtime {
                 } else {
                     storage::private_mcp(&db, &ledger, &identity, &input).await
                 };
-                if personal_on && is_personal_fixture(&env) {
+                if personal_on && gate.fixture {
                     if let Ok(ref v) = outcome {
                         let _ = crate::personal::trace_fixture_discovery(
                             &db,

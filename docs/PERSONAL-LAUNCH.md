@@ -18,7 +18,7 @@ Status: feature built and hosted only against two fabricated test accounts. Prod
 
 ## Release controls
 
-`AWG_PERSONAL_MODE` absent = disabled; `test` + exact comma-separated `AWG_PERSONAL_TEST_OWNERS` = disposable fixture test only; `enabled` = adult public self-service after the accountable operator approves the launch gates. Retain no test allowlist after testing. Don't enable for a public release solely because local tests pass. If public collection later needs to be paused, preserve consumer access/deletion rights through an approved rights workflow. No real data was submitted during engineering tests.
+`AWG_PERSONAL_MODE` absent = real collection paused, with existing authenticated owner rights still available; `test` + exact comma-separated `AWG_PERSONAL_TEST_OWNERS` = disposable fixture test only; `enabled` = adult public **web** self-service after the accountable operator approves the launch gates. Real MCP additionally requires `AWG_PERSONAL_MCP_MODE=enabled`. Retain no test allowlist after testing. Do not enable real collection solely because local tests pass. See [independent release gates](REAL-DATA-RELEASE-CHECKLIST.md). No real data was submitted during engineering tests.
 
 ### December 30 evening verification update
 
