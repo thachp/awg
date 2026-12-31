@@ -88,7 +88,7 @@ export function makeAuth(c: AuthConfig) {
   });
 }
 export type Auth = ReturnType<typeof makeAuth>;
-export type Identity = {sub: string; client_id?:string; scope?:string};
+export type Identity = {sub: string; client_id?:string; scope?:string; verified_email?:string};
 export function validNewActor(id: unknown): id is string {
   return typeof id === "string" && /^ba_[a-f0-9]{32}$/.test(id);
 }
@@ -109,5 +109,5 @@ export async function verifyOAuth(auth: Auth, token: string, origin: string, pat
 export async function verifyBrowser(auth: Auth, headers: Headers): Promise<Identity | null> {
   const data = await auth.api.getSession({headers});
   if (!data?.user.emailVerified || !validNewActor(data.user.id)) return null;
-  return {sub:data.user.id};
+  return {sub:data.user.id,verified_email:data.user.email};
 }

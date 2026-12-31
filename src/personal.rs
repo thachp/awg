@@ -8,7 +8,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use worker::{d1::D1Database, Env, Error, Method, Request, Result};
-const VERSION: &str = "personal-2026-12-31-v2";
+pub(crate) const VERSION: &str = "personal-2026-12-31-v2";
 const RESET_OUTDATED_GRANTS: &str = "UPDATE personal_assistant_grants SET can_read=0,can_write=0 WHERE owner_hash=?1 AND EXISTS(SELECT 1 FROM personal_journals WHERE owner_hash=?1 AND (policy_version<>?2 OR collection<>1))";
 const FIXTURE_TEXT: &str = "FICTIONAL AWG MCP fixture";
 const FIXTURE_TIME: &str = "2026-12-30T00:00:00Z";
@@ -27,7 +27,7 @@ fn fixture_valid(a: &Value) -> bool {
             .is_some_and(|o| o.len() == 4 && o.contains_key("idempotencyKey"))
 }
 
-const GATE:&str="EXISTS(SELECT 1 FROM personal_journals j WHERE j.owner_hash=?1 AND j.collection=1 AND j.deleting=0 AND j.policy_version=?2)";
+pub(crate) const GATE:&str="EXISTS(SELECT 1 FROM personal_journals j WHERE j.owner_hash=?1 AND j.collection=1 AND j.deleting=0 AND j.policy_version=?2)";
 const MCP_READ:&str="EXISTS(SELECT 1 FROM personal_assistant_grants g WHERE g.owner_hash=?1 AND g.client_id=?3 AND g.can_read=1)";
 const MCP_WRITE:&str="EXISTS(SELECT 1 FROM personal_assistant_grants g WHERE g.owner_hash=?1 AND g.client_id=?3 AND g.can_write=1)";
 fn error(msg: &str) -> Value {
@@ -36,7 +36,7 @@ fn error(msg: &str) -> Value {
 fn failure() -> Error {
     Error::RustError("Personal journal operation unavailable".into())
 }
-async fn tombstone(ledger: &D1Database, h: &str) -> Result<Option<Value>> {
+pub(crate) async fn tombstone(ledger: &D1Database, h: &str) -> Result<Option<Value>> {
     q(
         ledger,
         "SELECT requested_at,active_purged_at FROM personal_deletions WHERE owner_hash=?1",
@@ -47,7 +47,7 @@ async fn tombstone(ledger: &D1Database, h: &str) -> Result<Option<Value>> {
 }
 async fn state(db: &D1Database, ledger: &D1Database, h: &str) -> Result<Value> {
     if let Some(t) = tombstone(ledger, h).await? {
-        let followups=q(ledger,"SELECT recipient,due_at,completed_at FROM personal_deletion_followups WHERE owner_hash=?1 UNION ALL SELECT recipient,due_at,completed_at FROM personal_additional_recipient_followups WHERE owner_hash=?1 ORDER BY recipient",&[h])?.all().await?.results::<Value>()?;
+        let followups=q(ledger,"SELECT recipient,due_at,completed_at FROM personal_deletion_followups WHERE owner_hash=?1 UNION ALL SELECT recipient,due_at,completed_at FROM personal_additional_recipient_followups WHERE owner_hash=?1 UNION ALL SELECT 'caregiver' AS recipient,MIN(due_at),CASE WHEN COUNT(*)=COUNT(completed_at) THEN MAX(completed_at) ELSE NULL END FROM personal_caregiver_followups WHERE owner_hash=?1 HAVING COUNT(*)>0 ORDER BY recipient",&[h])?.all().await?.results::<Value>()?;
         return Ok(
             json!({"enabled":true,"deleted":true,"deletion":t,"policyVersion":VERSION,"followups":followups,"backupRetention":"Provider backups may persist up to 30 days; expiry is not yet independently verified."}),
         );
@@ -124,7 +124,12 @@ fn offset(v: &Value) -> Option<u64> {
         v["offset"].as_u64().filter(|n| *n <= 1_000_000)
     }
 }
-async fn journal_key(db: &D1Database, env: &Env, h: &str, journal: &str) -> Result<JournalKey> {
+pub(crate) async fn journal_key(
+    db: &D1Database,
+    env: &Env,
+    h: &str,
+    journal: &str,
+) -> Result<JournalKey> {
     let wrapped = q(
         db,
         "SELECT wrapped_dek FROM personal_journal_keys WHERE owner_hash=?1",
@@ -135,7 +140,7 @@ async fn journal_key(db: &D1Database, env: &Env, h: &str, journal: &str) -> Resu
     .ok_or_else(failure)?;
     KeyRing::from_env(env)?.open(h, journal, &wrapped).await
 }
-async fn ensure_key(
+pub(crate) async fn ensure_key(
     db: &D1Database,
     env: &Env,
     h: &str,
@@ -179,8 +184,23 @@ async fn page(
     off: u64,
     include_voided: bool,
 ) -> Result<Value> {
-    let c = client.unwrap_or("");
-    let where_sql = if client.is_some() {
+    page_with(db, env, h, client, off, include_voided, None).await
+}
+pub(crate) async fn page_with(
+    db: &D1Database,
+    env: &Env,
+    h: &str,
+    client: Option<&str>,
+    off: u64,
+    include_voided: bool,
+    shared: Option<&crate::personal_sharing::ShareContext>,
+) -> Result<Value> {
+    let c = shared
+        .map(|s| s.share_id.as_str())
+        .unwrap_or(client.unwrap_or(""));
+    let where_sql = if let Some(s) = shared {
+        crate::personal_sharing::operation_gate(false, s.assistant)
+    } else if client.is_some() {
         format!("{GATE} AND {MCP_READ}")
     } else {
         "EXISTS(SELECT 1 FROM personal_journals WHERE owner_hash=?1 AND deleting=0) AND (?2 IS NOT NULL) AND (?3 IS NOT NULL)".to_string()
@@ -188,7 +208,15 @@ async fn page(
     let source = if client.is_some() { "mcp" } else { "web" };
     let op = if include_voided { "export" } else { "read" };
     let off = off.to_string();
-    let res=db.batch(vec![q(db,&format!("SELECT 1 AS allowed WHERE {where_sql}"),&[h,VERSION,c])?,q(db,&format!("SELECT resource_id,effective_at,resource_json,voided_at FROM personal_records WHERE owner_hash=?1 AND {where_sql} {} ORDER BY julianday(effective_at) DESC,resource_id LIMIT 101 OFFSET CAST(?4 AS INTEGER)",if include_voided{""}else{"AND voided_at IS NULL"}),&[h,VERSION,c,&off])?,q(db,&format!("INSERT INTO personal_audit(owner_hash,source,operation,recipient_ref) SELECT ?1,?4,?5,NULLIF(?3,'') WHERE {where_sql}"),&[h,VERSION,c,source,op])?]).await?;
+    // A fresh-only grant excludes older events even if imported after acceptance.
+    let history_filter = if shared.is_some() {
+        "AND EXISTS(SELECT 1 FROM personal_caregiver_access cg WHERE cg.share_id=?3 AND cg.owner_hash=?1 AND (cg.include_history=1 OR (julianday(personal_records.effective_at)>=julianday(cg.accepted_at) AND julianday(personal_records.recorded_at)>=julianday(cg.accepted_at))))"
+    } else {
+        ""
+    };
+    let recipient = client.unwrap_or("");
+    let caregiver = shared.map(|s| s.share_id.as_str()).unwrap_or("");
+    let res=db.batch(vec![q(db,&format!("SELECT 1 AS allowed WHERE {where_sql}"),&[h,VERSION,c])?,q(db,&format!("SELECT resource_id,effective_at,resource_json,voided_at FROM personal_records WHERE owner_hash=?1 AND {where_sql} {history_filter} {} ORDER BY julianday(effective_at) DESC,resource_id LIMIT 101 OFFSET CAST(?4 AS INTEGER)",if include_voided{""}else{"AND voided_at IS NULL"}),&[h,VERSION,c,&off])?,q(db,&format!("INSERT INTO personal_audit(owner_hash,source,operation,recipient_ref,caregiver_ref) SELECT ?1,?4,?5,NULLIF(?6,''),NULLIF(?7,'') WHERE {where_sql}"),&[h,VERSION,c,source,op,recipient,caregiver])?]).await?;
     if res[0].results::<Value>()?.is_empty() {
         return Ok(error("Personal journal read access is not approved. Reconnect AWG in your assistant and complete journal setup and read permission during OAuth."));
     }
@@ -236,6 +264,17 @@ async fn log(
     a: &Value,
     fixture: bool,
 ) -> Result<Value> {
+    log_with(db, env, h, client, a, fixture, None).await
+}
+pub(crate) async fn log_with(
+    db: &D1Database,
+    env: &Env,
+    h: &str,
+    client: Option<&str>,
+    a: &Value,
+    fixture: bool,
+    shared: Option<&crate::personal_sharing::ShareContext>,
+) -> Result<Value> {
     if fixture && !fixture_valid(a) {
         return Ok(error(
             "Integration test accepts only the fixed fictional journal fixture",
@@ -245,8 +284,12 @@ async fn log(
     if !valid_key(key) {
         return Ok(error("A random UUID is required"));
     }
-    let c = client.unwrap_or("");
-    let gate = if client.is_some() {
+    let c = shared
+        .map(|s| s.share_id.as_str())
+        .unwrap_or(client.unwrap_or(""));
+    let gate = if let Some(s) = shared {
+        crate::personal_sharing::operation_gate(true, s.assistant)
+    } else if client.is_some() {
         format!("{GATE} AND {MCP_WRITE}")
     } else {
         format!("{GATE} AND (?3='')")
@@ -264,7 +307,21 @@ async fn log(
         ));
     };
     let id = key;
-    let (_k, time, mut resource) = match personal_model::make(a, id, &j) {
+    let mut caregiver_entry = a.clone();
+    let reporter = if shared.is_some() {
+        let v = a["reportedBy"].as_str().unwrap_or("");
+        if !matches!(v, "observed" | "owner_reported") {
+            return Ok(error("Choose observed or owner-reported information"));
+        }
+        caregiver_entry
+            .as_object_mut()
+            .ok_or_else(failure)?
+            .remove("reportedBy");
+        Some(v)
+    } else {
+        None
+    };
+    let (_k, time, mut resource) = match personal_model::make(&caregiver_entry, id, &j) {
         Ok(v) => v,
         Err(e) => return Ok(error(e)),
     };
@@ -273,11 +330,18 @@ async fn log(
     }
     let mut canonical = a.clone();
     canonical.as_object_mut().unwrap().remove("idempotencyKey");
+    if let Some(s) = shared {
+        resource["meta"]["tag"] = json!([{"system":"https://awg.dev/codes/data-mode","code":"caregiver-reported","display":"Authorized caregiver reported"}]);
+        resource["extension"].as_array_mut().ok_or_else(failure)?.push(json!({"url":"https://awg.dev/fhir/StructureDefinition/caregiver-author","valueString":s.caregiver_label}));
+        resource["extension"].as_array_mut().ok_or_else(failure)?.push(json!({"url":"https://awg.dev/fhir/StructureDefinition/caregiver-grant","valueString":s.share_id}));
+        resource["extension"].as_array_mut().ok_or_else(failure)?.push(json!({"url":"https://awg.dev/fhir/StructureDefinition/caregiver-report-source","valueCode":reporter}));
+        canonical["authorizedCaregiverGrant"] = json!(s.share_id);
+    }
     let crypto = ensure_key(db, env, h, &j, c, &gate).await?;
     let digest = crypto.digest(id, &canonical).await?;
     let rj = crypto.seal_record(id, &time, &resource).await?;
     let source = if client.is_some() { "mcp" } else { "web" };
-    let res=db.batch(vec![q(db,&format!("INSERT INTO personal_records(owner_hash,resource_id,idempotency_key,request_hash,effective_at,kind,resource_json) SELECT ?1,?4,?4,?5,?6,?7,?8 WHERE {gate} ON CONFLICT(owner_hash,idempotency_key) DO NOTHING"),&[h,VERSION,c,id,&digest,&time,"encrypted",&rj])?,q(db,&format!("INSERT INTO personal_audit(owner_hash,source,operation,recipient_ref,record_id) SELECT ?1,?5,'create',NULLIF(?3,''),?4 WHERE changes()=1 AND {gate}"),&[h,VERSION,c,id,source])?,q(db,&format!("SELECT request_hash,effective_at,resource_json,voided_at FROM personal_records WHERE owner_hash=?1 AND idempotency_key=?4 AND {gate}"),&[h,VERSION,c,id])?]).await?;
+    let res=db.batch(vec![q(db,&format!("INSERT INTO personal_records(owner_hash,resource_id,idempotency_key,request_hash,effective_at,kind,resource_json) SELECT ?1,?4,?4,?5,?6,?7,?8 WHERE {gate} ON CONFLICT(owner_hash,idempotency_key) DO NOTHING"),&[h,VERSION,c,id,&digest,&time,"encrypted",&rj])?,q(db,&format!("INSERT INTO personal_audit(owner_hash,source,operation,recipient_ref,record_id,caregiver_ref) SELECT ?1,?5,'create',NULLIF(?6,''),?4,NULLIF(?7,'') WHERE changes()=1 AND {gate}"),&[h,VERSION,c,id,source,client.unwrap_or(""),shared.map(|s|s.share_id.as_str()).unwrap_or("")])?,q(db,&format!("SELECT request_hash,effective_at,resource_json,voided_at FROM personal_records WHERE owner_hash=?1 AND idempotency_key=?4 AND {gate}"),&[h,VERSION,c,id])?]).await?;
     let rows = res[2].results::<Value>()?;
     let Some(row) = rows.first() else {
         return Ok(error("Personal record not saved"));
@@ -287,6 +351,11 @@ async fn log(
     }
     if !row["voided_at"].is_null() {
         return Ok(error("That entry was voided"));
+    }
+    // A caregiver append acknowledgement never returns record content, even on
+    // an idempotent retry. A read grant is required for a separate read.
+    if shared.is_some() {
+        return Ok(json!({"personal":true,"saved":true,"recordId":id}));
     }
     let saved = crypto
         .open_record(
@@ -375,7 +444,7 @@ pub async fn web(
         {
             let _ = KeyRing::from_env(env)?;
             let n = privacy::begin(ledger, epoch, actor, "personal_collection").await?;
-            db.batch(vec![q(db,RESET_OUTDATED_GRANTS,&[&h,VERSION])?,q(db,"INSERT INTO personal_journals(owner_hash,collection,policy_version) VALUES (?1,1,?2) ON CONFLICT(owner_hash) DO UPDATE SET collection=1,policy_version=excluded.policy_version WHERE deleting=0",&[&h,VERSION])?,q(db,"INSERT INTO personal_audit(owner_hash,source,operation) VALUES (?1,'web','collection.accept')",&[&h])?]).await?;
+            db.batch(vec![q(db,RESET_OUTDATED_GRANTS,&[&h,VERSION])?,q(db,"UPDATE personal_caregiver_access SET status='revoked',code_hash=NULL,email_binding=NULL,revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE owner_hash=?1 AND status<>'revoked' AND EXISTS(SELECT 1 FROM personal_journals WHERE owner_hash=?1 AND (policy_version<>?2 OR collection<>1))",&[&h,VERSION])?,q(db,"INSERT INTO personal_journals(owner_hash,collection,policy_version) VALUES (?1,1,?2) ON CONFLICT(owner_hash) DO UPDATE SET collection=1,policy_version=excluded.policy_version WHERE deleting=0",&[&h,VERSION])?,q(db,"INSERT INTO personal_audit(owner_hash,source,operation) VALUES (?1,'web','collection.accept')",&[&h])?]).await?;
             privacy::finish(db, ledger, n).await?;
             return Ok((200, decorate_web(gate, env, state(db, ledger, &h).await?)));
         }
@@ -384,7 +453,7 @@ pub async fn web(
                 return Ok((400, error("No personal journal")));
             }
             let n = privacy::begin(ledger, epoch, actor, "personal_withdraw").await?;
-            db.batch(vec![q(db,"UPDATE personal_journals SET collection=0 WHERE owner_hash=?1",&[&h])?,q(db,"UPDATE personal_assistant_grants SET can_read=0,can_write=0 WHERE owner_hash=?1",&[&h])?,q(db,"INSERT INTO personal_audit(owner_hash,source,operation) VALUES (?1,'web','collection.withdraw')",&[&h])?]).await?;
+            db.batch(vec![q(db,"UPDATE personal_journals SET collection=0 WHERE owner_hash=?1",&[&h])?,q(db,"UPDATE personal_assistant_grants SET can_read=0,can_write=0 WHERE owner_hash=?1",&[&h])?,q(db,"UPDATE personal_caregiver_access SET status='revoked',code_hash=NULL,email_binding=NULL,revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE owner_hash=?1 AND status<>'revoked'",&[&h])?,q(db,"INSERT INTO personal_audit(owner_hash,source,operation) VALUES (?1,'web','collection.withdraw')",&[&h])?]).await?;
             privacy::finish(db, ledger, n).await?;
             return Ok((200, decorate_web(gate, env, state(db, ledger, &h).await?)));
         }
@@ -462,7 +531,7 @@ pub async fn web(
             let Some(off) = offset(&v) else {
                 return Ok((400, error("Invalid page offset")));
             };
-            let rows=q(db,"SELECT at,source,operation,recipient_ref,record_id FROM personal_audit WHERE owner_hash=?1 ORDER BY id DESC LIMIT 101 OFFSET CAST(?2 AS INTEGER)",&[&h,&off.to_string()])?.all().await?.results::<Value>()?;
+            let rows=q(db,"SELECT at,source,operation,recipient_ref,record_id,caregiver_ref FROM personal_audit WHERE owner_hash=?1 ORDER BY id DESC LIMIT 101 OFFSET CAST(?2 AS INTEGER)",&[&h,&off.to_string()])?.all().await?.results::<Value>()?;
             outcome = json!({"personal":true,"audit":rows.iter().take(100).collect::<Vec<_>>(),"nextOffset":if rows.len()>100{Some(off+100)}else{None}})
         }
         "delete" if v["confirm"] == "DELETE PERSONAL JOURNAL" => {
@@ -486,8 +555,17 @@ pub async fn web(
             if claude_disclosed {
                 pending.push(q(ledger,"INSERT INTO personal_additional_recipient_followups(owner_hash,recipient,due_at) VALUES (?1,'anthropic',strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'))",&[&h])?);
             }
+            let caregivers=q(db,"SELECT DISTINCT g.recipient_hash FROM personal_audit a JOIN personal_caregiver_access g ON a.caregiver_ref=g.share_id AND a.owner_hash=g.owner_hash WHERE a.owner_hash=?1 AND a.operation='read' AND g.recipient_hash IS NOT NULL",&[&h])?.all().await?.results::<Value>()?;
+            for recipient in caregivers
+                .iter()
+                .filter_map(|x| x["recipient_hash"].as_str())
+            {
+                pending.push(q(ledger,"INSERT INTO personal_caregiver_followups(owner_hash,recipient_hash,due_at) VALUES (?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day')) ON CONFLICT(owner_hash,recipient_hash) DO NOTHING",&[&h,recipient])?);
+            }
             ledger.batch(pending).await?;
             db.batch(vec![
+                q(db,"UPDATE personal_caregiver_access SET status='revoked',code_hash=NULL,email_binding=NULL,revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE recipient_hash=?1 AND owner_hash<>?1 AND status<>'revoked'",&[&h])?,
+                q(db,"DELETE FROM personal_caregiver_access WHERE owner_hash=?1",&[&h])?,
                 q(
                     db,
                     "UPDATE personal_journals SET deleting=1,collection=0 WHERE owner_hash=?1",

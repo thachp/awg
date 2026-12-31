@@ -41,4 +41,4 @@ for folder,out in [('migrations','primary'),('ledger_migrations','ledger'),('aut
   assert not accum.strip() or accum.strip().startswith('--')
  (temp/(out+'.json')).write_text(json.dumps(arr))
 PY
-(cd auth-worker && AWG_AUTH_BUILD_DIR="$temp/auth" node test/worker-d1.mjs && AWG_STACK_DIR="$temp" node test/stack.mjs && AWG_STACK_DIR="$temp" AWG_STACK_REAL_MODE=1 node test/stack.mjs && AWG_STACK_DIR="$temp" AWG_STACK_CLAUDE_MODE=1 node test/stack.mjs && AWG_STACK_DIR="$temp" AWG_STACK_GROK_MODE=1 node test/stack.mjs)
+(cd auth-worker && AWG_AUTH_BUILD_DIR="$temp/auth" node test/worker-d1.mjs && AWG_STACK_DIR="$temp" node test/stack.mjs && AWG_STACK_DIR="$temp" AWG_STACK_REAL_MODE=1 node test/stack.mjs && AWG_STACK_DIR="$temp" AWG_STACK_CLAUDE_MODE=1 node test/stack.mjs && AWG_STACK_DIR="$temp" AWG_STACK_GROK_MODE=1 node test/stack.mjs && AWG_STACK_DIR="$temp" AWG_STACK_CLAUDE_MODE=1 AWG_STACK_CAREGIVER_MODE=1 node test/stack.mjs)

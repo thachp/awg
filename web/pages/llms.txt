@@ -13,6 +13,11 @@ AWG is a personal tracking tool, not a healthcare provider, diagnostic system, o
 - Use the journal only for information the user wants to record or retrieve. Preserve original measurements and observation times when supplied; ask about missing or ambiguous details rather than inventing them.
 - Assistant sharing is optional and revocable. Revoking access prevents future journal access but does not erase copies already held by an assistant provider. Review that provider's privacy settings and terms before sharing.
 
+### Authorized users
+
+- Journal owners can invite a trusted adult via **Authorized users** in the account menu. The recipient signs in using the invited email and explicitly accepts. Read and log permissions are separate, and past history is excluded unless the owner includes it.
+- If both people separately permit the connected assistant, use `list_my_shared_journals`, then `get_shared_journal_records` or `log_shared_journal_record` with the chosen share ID; never confuse a shared journal with the signed-in user's own journal. Ask whether a caregiver observation was directly observed or reported by the owner.
+
 ## Documentation
 
 - [AWG home and connection instructions](https://awg.dev/#connect): Setup guidance for connecting a supported assistant.

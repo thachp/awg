@@ -1,6 +1,6 @@
 import {useEffect,useId,useRef,type ReactNode} from 'react';
 
-export type SettingsPanel='display'|'privacy'|'data'|'export'|'history'|'delete';
+export type SettingsPanel='display'|'privacy'|'data'|'export'|'history'|'delete'|'caregivers';
 
 export default function Modal({title,description,children,onClose,busy=false}:{title:string;description?:string;children:ReactNode;onClose:()=>void;busy?:boolean}){
  const ref=useRef<HTMLDialogElement>(null),titleId=useId(),descriptionId=useId();

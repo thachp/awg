@@ -5,6 +5,7 @@ import AuthPage, {AuthControls} from './AuthPages';
 import './styles.css';
 import {DisplayPreferencesProvider,useDisplayPreferences,displayDate,displayMeasurement,formatMeasurement,type Preferences} from './displayPreferences';
 import PersonalJournal from './PersonalJournal';
+import AuthorizedUsers,{rememberCaregiverInvite} from './AuthorizedUsers';
 import type {SettingsPanel} from './Modal';
 
 type View = 'all' | 'pain' | 'bp';
@@ -153,7 +154,8 @@ function SignedInWorkspaces({panel,onPanelChange}:{panel:SettingsPanel|null;onPa
 function App() {
   const {isSignedIn,isPending,user}=useAuth();
   const demo=window.location.pathname==='/demo';
-  const [panel,setPanel]=useState<SettingsPanel|null>(()=>{const p=new URLSearchParams(window.location.search).get('settings');return p==='display'||p==='privacy'||p==='data'||p==='export'||p==='history'||p==='delete'?p:null});
+  const [pendingInvite,setPendingInvite]=useState(()=>rememberCaregiverInvite());
+  const [panel,setPanel]=useState<SettingsPanel|null>(()=>{const p=new URLSearchParams(window.location.search).get('settings');return pendingInvite?'caregivers':p==='display'||p==='privacy'||p==='data'||p==='export'||p==='history'||p==='delete'||p==='caregivers'?p:null});
   const [view, setView] = useState<View>('all');
   const [records, setRecords] = useState<DemoRecord[]>([]);
   const [error, setError] = useState(false);
@@ -181,7 +183,7 @@ function App() {
   if(!demo)return <>
     <header><a className="brand" href="/"><div className="logo" aria-hidden="true">a<span>.</span></div><div><strong>AWG</strong><small>Your wellness journal</small></div></a><nav aria-label="Primary navigation"><a href="#overview">Overview</a><a href="#conditions">Conditions</a><a href="#timeline">Timeline</a></nav><AuthControls onSettings={setPanel}/></header>
     <main><section><p className="eyebrow">YOUR HEALTH, IN CONTEXT</p><h1>Your personal wellness journal.</h1><p className="sub">Track your own health observations privately, at your own pace.</p></section>
-    {isPending?<p role="status">Loading your journal…</p>:isSignedIn?<><DisplayPreferencesProvider key={user?.id} open={panel==='display'} onClose={()=>setPanel(null)}><SignedInWorkspaces panel={panel} onPanelChange={setPanel}/></DisplayPreferencesProvider></>:<article className="card"><h2>Start your journal</h2><p>Sign in or create an account, then review your privacy choices before adding entries.</p><div className="actions"><a className="button primary" href="/sign-in">Sign in</a><a className="button" href="/sign-up">Create account</a></div></article>}
+    {isPending?<p role="status">Loading your journal…</p>:isSignedIn?<><DisplayPreferencesProvider key={user?.id} open={panel==='display'} onClose={()=>setPanel(null)}><SignedInWorkspaces panel={panel} onPanelChange={setPanel}/><AuthorizedUsers key={user?.id} open={panel==='caregivers'} onClose={()=>setPanel(null)} pendingInvite={pendingInvite} onInviteHandled={()=>{sessionStorage.removeItem('awg-pending-caregiver-invite');setPendingInvite('')}}/></DisplayPreferencesProvider></>:<article className="card"><h2>Start your journal</h2><p>{pendingInvite?'Sign in with the email address your caregiver invitation was sent to.':'Sign in or create an account, then review your privacy choices before adding entries.'}</p><div className="actions"><a className="button primary" href="/sign-in">Sign in</a><a className="button" href="/sign-up">Create account</a></div></article>}
     <footer>AWG · A Wellness Guide <span>© 2026 AWG</span><a href="/terms">Terms of Service</a><a href="/privacy">Privacy Policy</a><a href="/consumer-health-privacy">Consumer Health Data Privacy Policy</a><a href="/demo">Fictional demo</a></footer></main>
   </>;
   return <>

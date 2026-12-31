@@ -4,14 +4,15 @@ import {readFile} from "node:fs/promises";
 import {importJWK,SignJWT} from "jose";
 const origin="https://awg.dev";
 const claudeMode=process.env.AWG_STACK_CLAUDE_MODE==="1";
+const caregiverMode=process.env.AWG_STACK_CAREGIVER_MODE==="1";
 const grokMode=process.env.AWG_STACK_GROK_MODE==="1";
 const realMode=grokMode||claudeMode||process.env.AWG_STACK_REAL_MODE==="1";
 const root=process.env.AWG_STACK_DIR??"/tmp/awg-auth-stack";
 const key=Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
 const actor="user_local_fixture",otherActor="user_local_fixture_other";
 const mf=new Miniflare(convertV4MiniflareOptions({rootPath:root,workers:[
-{name:"awg",modules:[{type:"ESModule",path:"awg/index.js"},{type:"CompiledWasm",path:"awg/index_bg.wasm"}],compatibilityDate:"2026-12-30",d1Databases:{AWG_DB:"local-awesome-fictional-db",AWG_PRIVACY:"local-private-ledger"},serviceBindings:{AWG_AUTH:"auth",AWG_AUTH_VERIFY:{name:"auth",entrypoint:"VerifyIdentity"}},bindings:{AWG_CLAUDE_MCP_MODE:claudeMode?"enabled":"",AWG_GROK_DEMO_MODE:grokMode?"enabled":"",AWG_PERSONAL_MODE:realMode?"enabled":"test",AWG_PERSONAL_MCP_MODE:realMode?"enabled":"",AWG_PERSONAL_TEST_OWNERS:realMode?"":actor+","+otherActor,AWG_PERSONAL_KEK_RING:JSON.stringify({active:"local1",keys:{local1:key}})},ratelimits:{AWG_RATE:{namespace_id:"42",simple:{limit:120,period:60}}}},
-{name:"auth",modules:true,scriptPath:"auth/worker.js",compatibilityDate:"2026-12-30",compatibilityFlags:["nodejs_compat"],d1Databases:{AUTH_DB:"local-auth-db"},bindings:{AUTH_ORIGIN:origin,BETTER_AUTH_SECRET:"fictional-stack-test-secret-at-least-32-bytes-only",AUTH_ALLOW_NEW_ACCOUNTS:"true",AUTH_FROM:"auth@example.invalid"},email:{send_email:[{name:"AUTH_EMAIL",allowed_destination_addresses:["fixture@example.invalid","other-fixture@example.invalid"],allowed_sender_addresses:["auth@example.invalid"]}]}}
+{name:"awg",modules:[{type:"ESModule",path:"awg/index.js"},{type:"CompiledWasm",path:"awg/index_bg.wasm"}],compatibilityDate:"2026-12-30",d1Databases:{AWG_DB:"local-awesome-fictional-db",AWG_PRIVACY:"local-private-ledger"},serviceBindings:{AWG_AUTH:"auth",AWG_AUTH_VERIFY:{name:"auth",entrypoint:"VerifyIdentity"}},bindings:{AWG_CAREGIVER_MODE:caregiverMode?"enabled":"",AWG_CLAUDE_MCP_MODE:claudeMode?"enabled":"",AWG_GROK_DEMO_MODE:grokMode?"enabled":"",AWG_PERSONAL_MODE:realMode?"enabled":"test",AWG_PERSONAL_MCP_MODE:realMode?"enabled":"",AWG_PERSONAL_TEST_OWNERS:realMode?"":actor+","+otherActor,AWG_PERSONAL_KEK_RING:JSON.stringify({active:"local1",keys:{local1:key}})},ratelimits:{AWG_RATE:{namespace_id:"42",simple:{limit:120,period:60}}}},
+{name:"auth",modules:true,scriptPath:"auth/worker.js",compatibilityDate:"2026-12-30",compatibilityFlags:["nodejs_compat"],d1Databases:{AUTH_DB:"local-auth-db"},bindings:{AUTH_ORIGIN:origin,BETTER_AUTH_SECRET:"fictional-stack-test-secret-at-least-32-bytes-only",AUTH_ALLOW_NEW_ACCOUNTS:"true",AUTH_FROM:"auth@example.invalid"},email:{send_email:[{name:"AUTH_EMAIL",allowed_destination_addresses:["fixture@example.invalid","other-fixture@example.invalid","stranger@example.invalid"],allowed_sender_addresses:["auth@example.invalid"]}]}}
 ]}));
 try{
  for(const [binding,worker,sql] of [["AWG_DB","awg","primary"],["AWG_PRIVACY","awg","ledger"],["AUTH_DB","auth","auth"]]){
@@ -89,7 +90,7 @@ try{
  console.log("PASS: 60-minute OAuth access and noninteractive rotating refresh");
 
  const tool=(path,token,method,params)=>mf.dispatchFetch(origin+path,{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+token},body:JSON.stringify({jsonrpc:"2.0",id:1,method,params})});
- const listed=await tool("/mcp",tokens.access_token,"tools/list",{});assert.equal(listed.status,200,await listed.clone().text());const catalog=(await listed.json()).result.tools;assert.equal(catalog.length,realMode?2:15);
+ const listed=await tool("/mcp",tokens.access_token,"tools/list",{});assert.equal(listed.status,200,await listed.clone().text());const catalog=(await listed.json()).result.tools;assert.equal(catalog.length,caregiverMode?5:realMode?2:15);
  if(grokMode){assert.deepEqual(catalog.map(t=>t.name).sort(),["get_demo_records","get_demo_summary"]);const denied=await tool("/mcp",tokens.access_token,"tools/call",{name:"get_my_personal_records",arguments:{}});assert.ok((await denied.json()).error);const deniedWrite=await tool("/mcp",tokens.access_token,"tools/call",{name:"log_my_personal_record",arguments:{}});assert.ok((await deniedWrite.json()).error);const primary=await mf.getD1Database("AWG_DB","awg");assert.equal((await primary.prepare("SELECT COUNT(*) n FROM personal_journals").first()).n,0);assert.equal((await primary.prepare("SELECT COUNT(*) n FROM personal_assistant_grants").first()).n,0);assert.equal((await post("/api/personal",{action:"accept_collection",policyVersion:"personal-2026-12-31-v2",adultSelf:true,usResident:true},cookie)).status,200);
 assert.equal((await post("/api/personal",{action:"set_assistant",provider:"grok",read:true,write:true,acknowledged:true,policyVersion:"personal-2026-12-31-v2"},cookie)).status,400);
 assert.equal((await post("/api/personal",{action:"set_assistant",provider:"chatgpt",read:true,write:true,acknowledged:true,policyVersion:"personal-2026-12-31-v2"},cookie)).status,200);
@@ -98,11 +99,72 @@ const anotherDenied=await tool("/mcp",tokens.access_token,"tools/call",{name:"ge
 const publicDemo=await tool("/mcp",tokens.access_token,"tools/call",{name:"get_demo_records",arguments:{}});assert.doesNotMatch(await publicDemo.text(),/FICTIONAL EXISTING OWNER JOURNAL/);
 assert.equal((await post("/api/personal",{action:"delete",confirm:"DELETE PERSONAL JOURNAL"},cookie)).status,200);
 console.log("PASS: Grok exact OAuth callback and PKCE; only read-only public fictional tools even with existing owner journal and ChatGPT grant");}
- if(realMode&&!grokMode){assert.deepEqual(catalog.map(t=>t.name).sort(),["get_my_personal_records","log_my_personal_record"]); const legacy=await tool("/mcp",tokens.access_token,"tools/call",{name:"get_my_test_records",arguments:{}});assert.equal((await legacy.json()).result.isError,true); console.log("PASS: public real-mode OAuth onboarding, isolated production catalog, legacy tool denied");}
+ if(realMode&&!grokMode){assert.deepEqual(catalog.map(t=>t.name).sort(),(caregiverMode?["get_my_personal_records","get_shared_journal_records","list_my_shared_journals","log_my_personal_record","log_shared_journal_record"]:["get_my_personal_records","log_my_personal_record"])); const legacy=await tool("/mcp",tokens.access_token,"tools/call",{name:"get_my_test_records",arguments:{}});assert.equal((await legacy.json()).result.isError,true); console.log("PASS: public real-mode OAuth onboarding, isolated production catalog, legacy tool denied");}
  assert.equal((await tool("/mcp/journal-v2",tokens.access_token,"tools/list",{})).status,401);
  assert.equal((await tool("/mcp/journal",tokens.access_token,"tools/list",{})).status,401);
  assert.equal((await tool("/mcp",tokens.id_token,"tools/list",{})).status,401);
  assert.equal((await tool("/mcp",tokens.access_token.slice(0,-3)+"bad","tools/list",{})).status,401);
+
+ if(caregiverMode){
+   const makeAccount=async(email)=>{
+    const name="Fictional Sharing Account",password="fictional-sharing-password-1234";
+    assert.equal((await post("/api/auth/sign-up/email",{name,email,password})).status,200);
+    await db.prepare('UPDATE "user" SET emailVerified=1 WHERE email=?').bind(email).run();
+    const login=await post("/api/auth/sign-in/email",{email,password});assert.equal(login.status,200);
+    return login.headers.getSetCookie().map(x=>x.split(";")[0]).join("; ");
+   };
+   const owner=await makeAccount("other-fixture@example.invalid"), stranger=await makeAccount("stranger@example.invalid");
+   const personal=(c,a)=>post("/api/personal",a,c), share=(c,a)=>post("/api/sharing",a,c);
+   const ok=async r=>{assert.equal(r.status,200,await r.clone().text());return r.json()};
+   const collection={action:"accept_collection",policyVersion:choice.policyVersion,adultSelf:true,usResident:true};
+   await ok(await personal(owner,collection));
+   const entry=(text,at=new Date().toISOString())=>({kind:"journal",at,text,idempotencyKey:crypto.randomUUID()});
+   await ok(await personal(owner,{action:"log",entry:entry("FICTIONAL OLD PRIVATE NOTE","2026-12-30T00:00:00Z")}));
+   const prefs=(await ok(await get("/api/sharing",owner))).policyVersion;
+   const invite=async(read,write,includeHistory,cl=true)=>ok(await share(owner,{action:"invite",email:account.email,journalLabel:"Fictional owner",caregiverLabel:"Fictional caregiver",read,write,includeHistory,chatgpt:false,claude:cl,acknowledged:true,providerAcknowledged:cl,policyVersion:prefs}));
+   const codeOf=i=>new URL(i.inviteUrl).hash.slice(8);
+   const accept=(i,cl=true)=>share(cookie,{action:"accept_invite",code:codeOf(i),adult:true,acknowledged:true,claude:cl,providerAcknowledged:cl,policyVersion:prefs});
+   const invite1=await invite(true,true,false);
+   assert.equal((await share(stranger,{action:"inspect_invite",code:codeOf(invite1)})).status,404);
+   assert.equal((await share(stranger,{action:"accept_invite",code:codeOf(invite1),adult:true,acknowledged:true,policyVersion:prefs})).status,404);
+   const inspected=await ok(await share(cookie,{action:"inspect_invite",code:codeOf(invite1)}));assert.equal(inspected.includeHistory,false);
+   await ok(await accept(invite1));assert.equal((await accept(invite1)).status,404);
+   assert.equal((await share(stranger,{action:"read",share_id:invite1.share_id})).status,403);
+   assert.equal((await ok(await share(cookie,{action:"read",share_id:invite1.share_id}))).records.length,0);
+   const added={...entry("FICTIONAL CAREGIVER NOTE"),reportedBy:"owner_reported"};
+   const receipt=await ok(await share(cookie,{action:"log",share_id:invite1.share_id,entry:added}));assert.equal(receipt.saved,true);assert.equal(receipt.record,undefined);
+   await ok(await share(cookie,{action:"log",share_id:invite1.share_id,entry:added}));
+   const shared=await ok(await share(cookie,{action:"read",share_id:invite1.share_id}));
+   assert.equal(shared.records.length,1);assert.match(JSON.stringify(shared),/FICTIONAL CAREGIVER NOTE/);assert.match(JSON.stringify(shared),/Fictional caregiver/);assert.doesNotMatch(JSON.stringify(shared),/FICTIONAL OLD PRIVATE NOTE/);
+   assert.doesNotMatch(await (await get("/api/personal",cookie)).text(),/FICTIONAL CAREGIVER NOTE/);
+   assert.match(await (await get("/api/personal",owner)).text(),/FICTIONAL CAREGIVER NOTE/);
+   const primary=await mf.getD1Database("AWG_DB","awg");
+   assert.doesNotMatch(JSON.stringify(await primary.prepare("SELECT encrypted_meta FROM personal_caregiver_access").all()),/Fictional caregiver|fixture@example.invalid/);
+   assert.doesNotMatch(JSON.stringify(await primary.prepare("SELECT resource_json FROM personal_records").all()),/FICTIONAL CAREGIVER NOTE/);
+   const call=async(name,args={})=>{const r=await tool("/mcp",tokens.access_token,"tools/call",{name,arguments:args});assert.equal(r.status,200);return (await r.json()).result};
+   assert.match(JSON.stringify(await call("list_my_shared_journals")),/Fictional owner/);
+   assert.match(JSON.stringify(await call("get_shared_journal_records",{shareId:invite1.share_id})),/FICTIONAL CAREGIVER NOTE/);
+   const mcpEntry={...entry("FICTIONAL CAREGIVER MCP"),reportedBy:"observed",shareId:invite1.share_id};
+   assert.equal((await call("log_shared_journal_record",mcpEntry)).isError,false);
+   await ok(await share(owner,{action:"revoke",share_id:invite1.share_id}));
+   assert.equal((await share(cookie,{action:"read",share_id:invite1.share_id})).status,403);
+   assert.equal((await call("get_shared_journal_records",{shareId:invite1.share_id})).isError,true);
+   assert.equal((await call("log_shared_journal_record",mcpEntry)).isError,true);
+   const invite2=await invite(false,true,false);await ok(await accept(invite2));
+   assert.equal((await share(cookie,{action:"read",share_id:invite2.share_id})).status,403);
+   assert.equal((await call("get_shared_journal_records",{shareId:invite2.share_id})).isError,true);
+   assert.equal((await ok(await share(cookie,{action:"log",share_id:invite2.share_id,entry:{...entry("FICTIONAL LOG ONLY"),reportedBy:"observed"}}))).saved,true);
+   await ok(await share(owner,{action:"revoke",share_id:invite2.share_id}));
+   const invite3=await invite(true,false,true,false);await ok(await accept(invite3,false));
+   assert.match(JSON.stringify(await ok(await share(cookie,{action:"read",share_id:invite3.share_id}))),/FICTIONAL OLD PRIVATE NOTE/);
+   assert.equal((await call("get_shared_journal_records",{shareId:invite3.share_id})).isError,true);
+   assert.equal((await share(cookie,{action:"log",share_id:invite3.share_id,entry:added})).status,403);
+   await ok(await personal(owner,{action:"delete",confirm:"DELETE PERSONAL JOURNAL"}));
+   assert.equal((await share(cookie,{action:"read",share_id:invite3.share_id})).status,403);
+   const ledger=await mf.getD1Database("AWG_PRIVACY","awg");
+   assert.equal((await ledger.prepare("SELECT COUNT(*) n FROM personal_caregiver_followups").first()).n,1);
+   console.log("PASS: caregiver invitation identity binding, history opt-in, read/write isolation, attribution, ciphertext, MCP provider scope, revocation and owner deletion");
+ }
  if(claudeMode){
   const params={name:"log_my_personal_record",arguments:{kind:"journal",at:"2026-12-30T00:00:00Z",text:"FICTIONAL CLAUDE TEST ONLY",idempotencyKey:crypto.randomUUID()}};
   const read=()=>tool("/mcp",tokens.access_token,"tools/call",{name:"get_my_personal_records",arguments:{}});
@@ -113,7 +175,7 @@ console.log("PASS: Grok exact OAuth callback and PKCE; only read-only public fic
   assert.equal((await (await read()).json()).result.isError,true);
   const state=await (await get("/api/personal",cookie)).json();assert.equal(state.assistants.chatgpt.read,true);
   assert.equal((await post("/api/personal",{action:"delete",confirm:"DELETE PERSONAL JOURNAL"},cookie)).status,200);
-  const ledger=await mf.getD1Database("AWG_PRIVACY","awg");assert.equal((await ledger.prepare("SELECT COUNT(*) n FROM personal_additional_recipient_followups WHERE recipient='anthropic'").first()).n,1);
+  const ledger=await mf.getD1Database("AWG_PRIVACY","awg");assert.equal((await ledger.prepare("SELECT COUNT(*) n FROM personal_additional_recipient_followups WHERE recipient='anthropic'").first()).n,caregiverMode?2:1);
   assert.equal((await ledger.prepare("SELECT COUNT(*) n FROM personal_deletion_followups WHERE recipient='chatgpt'").first()).n,0);
   assert.equal((await primary.prepare("SELECT COUNT(*) n FROM personal_records").first()).n,0);
   console.log("PASS: Claude public PKCE OAuth, no ChatGPT grant reuse, encrypted fictional read/write, provider revocation and independent Anthropic deletion followup");

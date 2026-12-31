@@ -57,3 +57,7 @@ Use fabricated records in all development and integration tests. Never commit cr
 - [Application encryption](docs/PERSONAL-ENCRYPTION.md)
 
 Do not roll back a serving database or restore historical grants. Revocation prevents future access; external copies and backup expiry are separate from active storage deletion. Provider terms and privacy settings must be reviewed before sharing personal information.
+
+### Authorized users
+
+Owners can invite a verified adult with separate read and append permissions using the account menu. New records only by default; past history and caregiver assistant access require explicit opt-in. See [caregiver sharing design](docs/CAREGIVER-SHARING.md).

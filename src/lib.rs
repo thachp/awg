@@ -12,6 +12,8 @@ mod personal;
 mod personal_crypto;
 mod personal_gate;
 mod personal_model;
+#[cfg(target_arch = "wasm32")]
+mod personal_sharing;
 mod preferences;
 #[cfg(target_arch = "wasm32")]
 mod privacy;
@@ -358,7 +360,7 @@ mod runtime {
         status["ready"] = json!(
             status["blocked"] == false
                 && status["collection"] == true
-                && (status["mode"]=="fictional" || status["hasJournal"]==true)
+                && (status["mode"] == "fictional" || status["hasJournal"] == true)
                 && status["sharing"] == true
                 && pref.is_some()
         );
@@ -494,6 +496,7 @@ mod runtime {
             "/api/session"
                 | "/api/pilot"
                 | "/api/personal"
+                | "/api/sharing"
                 | "/api/preferences"
                 | "/mcp"
                 | "/mcp/demo"
@@ -604,7 +607,7 @@ mod runtime {
                 }
             }
         }
-        if path == "/api/pilot" || path == "/api/personal" {
+        if path == "/api/pilot" || path == "/api/personal" || path == "/api/sharing" {
             if req
                 .headers()
                 .get("Origin")?
@@ -626,7 +629,18 @@ mod runtime {
                     }
                     let db = env.d1("AWG_DB")?;
                     let ledger = env.d1("AWG_PRIVACY")?;
-                    let outcome = if path == "/api/personal" {
+                    let outcome = if path == "/api/sharing" {
+                        crate::personal_sharing::web(
+                            &mut req,
+                            &env,
+                            &db,
+                            &ledger,
+                            actor,
+                            identity.as_ref().and_then(|v| v["verified_email"].as_str()),
+                            personal_gate(&env, actor),
+                        )
+                        .await
+                    } else if path == "/api/personal" {
                         crate::personal::web(
                             &mut req,
                             &env,
@@ -812,6 +826,8 @@ mod runtime {
                         403,
                     );
                 }
+                let shared_call = input["method"] == "tools/call"
+                    && crate::personal_sharing::is_tool(input["params"]["name"].as_str());
                 let personal_call = input["method"] == "tools/call"
                     && matches!(
                         input["params"]["name"].as_str(),
@@ -822,6 +838,8 @@ mod runtime {
                 // must not disable the separately consented personal journal handshake.
                 let outcome = if input.get("id").is_none() {
                     Ok(None)
+                } else if shared_call {
+                    crate::personal_sharing::mcp(&db, &env, &ledger, &identity, &input, gate).await
                 } else if personal_call {
                     if !personal_on {
                         Ok(Some(
@@ -864,6 +882,9 @@ mod runtime {
                                     tools.extend(crate::personal::tools(true));
                                 } else {
                                     *tools = crate::personal::tools(false);
+                                    if crate::personal_sharing::enabled(&env, gate) {
+                                        tools.extend(crate::personal_sharing::tools());
+                                    }
                                 }
                             }
                         }
