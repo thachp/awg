@@ -16,6 +16,8 @@ export const GROK = "https://grok.com/oauth/mcp-client.json";
 export const GROK_CALLBACK = "https://grok.com/connectors-oauth-exchange-code/";
 export const CLIENT_IDS = [CHATGPT, CLAUDE, CLAUDE_CONFIDENTIAL, GROK];
 export const MCP_PATHS = ["/mcp", "/mcp/journal", "/mcp/journal-v2", "/mcp/connection-check"] as const;
+// Keep ordinary conversations open for an hour; journal permissions are checked on every request.
+export const ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
 export type AuthConfig = {
   origin: string; secret: string; database: NonNullable<BetterAuthOptions["database"]>;
   google?: {clientId: string;clientSecret: string};
@@ -54,7 +56,7 @@ export async function pinnedClientMetadata(input: RequestInfo | URL, keys: JSONW
 export function makeAuth(c: AuthConfig) {
   if (!originAllowed(c.origin) || c.secret.length < 32) throw Error("Invalid auth configuration");
   const issuer = c.origin + "/api/auth";
-  const resources = MCP_PATHS.map(path => ({identifier: c.origin + path, allowedScopes: ["openid", "offline_access"], accessTokenTtl: 300}));
+  const resources = MCP_PATHS.map(path => ({identifier: c.origin + path, allowedScopes: ["openid", "offline_access"], accessTokenTtl: ACCESS_TOKEN_TTL_SECONDS}));
   return betterAuth({
     appName: "A Wellness Guide", baseURL: c.origin, basePath: "/api/auth", secret: c.secret,
     database: c.database, trustedOrigins: [c.origin], disabledPaths: ["/token"],
@@ -79,7 +81,7 @@ export function makeAuth(c: AuthConfig) {
         clientRegistrationDefaultResources: resources.map(x=>x.identifier),
         clientRegistrationDefaultScopes:["openid","offline_access"],
         allowDynamicClientRegistration:false, allowUnauthenticatedClientRegistration:false,
-        accessTokenExpiresIn:300, refreshTokenExpiresIn:60*60*24*30}),
+        accessTokenExpiresIn:ACCESS_TOKEN_TTL_SECONDS, refreshTokenExpiresIn:60*60*24*30}),
       cimd({metadataProfile:"mcp-2026-07-28", fetchClientMetadataResource: input => pinnedClientMetadata(input, c.clientJwks, c.claudeJwks),
         isMetadataDocumentUrlAllowed: url => CLIENT_IDS.includes(url)})
     ]

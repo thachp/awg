@@ -14,6 +14,8 @@ Authentication: **OAuth** (authorization code with S256 PKCE).
 4. Return to the assistant and refresh/enable AWG's tools. A new user's journal is created during onboarding; visiting the dashboard first is not required.
 5. Confirm private tool access before sending personal information. If connection fails, reconnect and complete onboarding; do not submit health information until access is confirmed.
 
+Access tokens last one hour. Assistants that request and support OAuth refresh tokens can renew without signing in again. AWG checks current journal permissions on every call, including after renewal.
+
 Private journal integrations are available for supported ChatGPT and Claude accounts. Other clients require a reviewed OAuth integration. See the [assistant setup guide](https://awg.dev/llms.txt) and [connection instructions](https://awg.dev/#connect). Users can manage their journal and revoke permissions at [My Journal](https://awg.dev/dashboard).
 
 ### Private MCP tools

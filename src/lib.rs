@@ -698,7 +698,15 @@ mod runtime {
                         } else {
                             r#"Bearer resource_metadata="https://awg.dev/.well-known/oauth-protected-resource/mcp", scope="openid""#
                         };
-                        res.headers_mut().set("WWW-Authenticate", challenge)?;
+                        // A presented but rejected token is distinguishable from
+                        // an initial unauthenticated request. Clients can refresh
+                        // it instead of restarting interactive OAuth.
+                        let challenge = if req.headers().get("Authorization")?.is_some() {
+                            format!("{challenge}, error=\"invalid_token\"")
+                        } else {
+                            challenge.to_string()
+                        };
+                        res.headers_mut().set("WWW-Authenticate", &challenge)?;
                         return Ok(res);
                     }
                     Err(_) => {

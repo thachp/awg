@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {DatabaseSync} from "node:sqlite";
-import {generateKeyPair, exportJWK, SignJWT} from "jose";
+import {generateKeyPair, exportJWK, SignJWT, decodeJwt} from "jose";
 import {getMigrations} from "better-auth/db/migration";
-import {makeAuth,pinnedClientMetadata,verifyBrowser,verifyOAuth,CHATGPT,CALLBACK,CLAUDE,CLAUDE_CONFIDENTIAL,CLAUDE_CALLBACK} from "../src/auth.ts";
+import {makeAuth,pinnedClientMetadata,verifyBrowser,verifyOAuth,CHATGPT,CALLBACK,CLAUDE,CLAUDE_CONFIDENTIAL,CLAUDE_CALLBACK,ACCESS_TOKEN_TTL_SECONDS} from "../src/auth.ts";
 const origin="http://localhost:8787";
 const secret="local-fictitious-test-secret-32-bytes-only";
 const digest = async(s:string)=>Buffer.from(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(s))).toString("base64url");
-test("verified email, live sessions, pinned signed client discovery, and MCP PKCE",async()=>{
+test("verified email, live sessions, pinned signed client discovery, and MCP PKCE",async(t)=>{
  const db=new DatabaseSync(":memory:");
  const {publicKey,privateKey}=await generateKeyPair("RS256");
  const jwk={...await exportJWK(publicKey),kid:"fixture-rsa",alg:"RS256",use:"sig"};
@@ -50,7 +50,7 @@ test("verified email, live sessions, pinned signed client discovery, and MCP PKC
  const m=await metadata.json() as Record<string,unknown>;
  assert.equal(m.issuer,origin+"/api/auth");
  assert.equal(m.client_id_metadata_document_supported,true);
- assert.equal(m.registration_endpoint,undefined);
+ assert.equal(m.registration_endpoint,undefined);assert.ok((m.scopes_supported as string[]).includes("offline_access"));
  const valid=await pinnedClientMetadata(CHATGPT);assert.equal(valid.status,200);
  assert.equal((await pinnedClientMetadata("https://127.0.0.1/secret")).status,404);
  const verifier="fictional-test-pkce-verifier-1234567890123456789";
@@ -72,7 +72,7 @@ test("verified email, live sessions, pinned signed client discovery, and MCP PKC
  const exchange=await redeem({client_assertion_type:"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",client_assertion:validAssertion});
  assert.equal(exchange.status,200,await exchange.clone().text());
  const tokens=await exchange.json() as {access_token:string;id_token:string;refresh_token:string};
- assert.ok(tokens.access_token&&tokens.refresh_token);
+ assert.ok(tokens.access_token&&tokens.refresh_token);assert.equal(decodeJwt(tokens.access_token).exp!-decodeJwt(tokens.access_token).iat!,ACCESS_TOKEN_TTL_SECONDS);
  assert.deepEqual(await verifyOAuth(auth,tokens.access_token,origin,"/mcp/journal"),{sub:actor!.sub,client_id:CHATGPT,scope:"openid offline_access"});
  assert.equal(await verifyOAuth(auth,tokens.access_token,origin,"/mcp"),null);
  assert.equal(await verifyOAuth(auth,tokens.id_token,origin,"/mcp/journal"),null);
@@ -80,8 +80,12 @@ test("verified email, live sessions, pinned signed client discovery, and MCP PKC
  assert.equal(await verifyOAuth(auth,"not-a-real-token",origin,"/mcp/journal"),null);
  const refresh=(clientAssertion:string)=>auth.handler(new Request(tokenUrl,{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({grant_type:"refresh_token",client_id:CHATGPT,refresh_token:tokens.refresh_token,resource:origin+"/mcp/journal",client_assertion_type:"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",client_assertion:clientAssertion})}));
  assert.notEqual((await refresh(validAssertion)).status,200,"client assertion replay must fail");
+ // Advance the isolated clock beyond access expiry, not refresh expiry.
+ t.mock.timers.enable({apis:["Date"],now:(decodeJwt(tokens.access_token).exp!+2)*1000});
+ assert.equal(await verifyOAuth(auth,tokens.access_token,origin,"/mcp/journal"),null,"expired access token must be rejected");
+
  const refreshed=await refresh(await assertion());assert.equal(refreshed.status,200,await refreshed.clone().text());
- const newTokens=await refreshed.json() as {access_token:string;refresh_token:string};
+ const newTokens=await refreshed.json() as {access_token:string;refresh_token:string;expires_in:number};assert.equal(newTokens.expires_in,3600);
  assert.ok(newTokens.refresh_token&&newTokens.refresh_token!==tokens.refresh_token);
  assert.equal((await verifyOAuth(auth,newTokens.access_token,origin,"/mcp/journal"))?.sub,actor!.sub);
  assert.equal(await verifyOAuth(auth,newTokens.access_token,origin,"/mcp"),null);
@@ -100,6 +104,18 @@ test("verified email, live sessions, pinned signed client discovery, and MCP PKC
  const result=await response.json() as {access_token:string;refresh_token:string};
  assert.equal((await verifyOAuth(auth,result.access_token,origin,"/mcp"))?.client_id,id);
  assert.equal(await verifyOAuth(auth,result.access_token,origin,"/mcp/journal-v2"),null);
+ assert.equal(decodeJwt(result.access_token).exp!-decodeJwt(result.access_token).iat!,3600);
+ assert.ok(result.refresh_token);
+ // Clients may omit the resource parameter when refreshing. The original
+ // journal audience must remain bound and a fresh refresh token must rotate.
+ const credential2=id===CLAUDE_CONFIDENTIAL?{client_assertion_type:"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",client_assertion:await new SignJWT({}).setProtectedHeader({alg:"ES256",kid:claudeJwk.kid}).setIssuer(id).setSubject(id).setAudience(tokenUrl).setIssuedAt().setExpirationTime("2m").setJti(crypto.randomUUID()).sign(claudePair.privateKey)}:{};
+ const renew=await auth.handler(new Request(tokenUrl,{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({grant_type:"refresh_token",client_id:id,refresh_token:result.refresh_token,...credential2})}));
+ assert.equal(renew.status,200,await renew.clone().text());
+ const renewed=await renew.json() as {access_token:string;refresh_token:string;expires_in:number};
+ assert.equal(renewed.expires_in,3600);assert.ok(renewed.refresh_token&&renewed.refresh_token!==result.refresh_token);
+ assert.equal((await verifyOAuth(auth,renewed.access_token,origin,"/mcp"))?.client_id,id);
+ assert.equal(await verifyOAuth(auth,renewed.access_token,origin,"/mcp/journal-v2"),null);
+
  }
  db.close();
 });

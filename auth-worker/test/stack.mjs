@@ -52,6 +52,9 @@ try{
  const bad=await mf.dispatchFetch(origin+"/api/preferences",{method:"POST",headers:{origin:"https://elsewhere.invalid",cookie,"content-type":"application/json"},body:JSON.stringify({unitSystem:"imperial",timezone:"UTC"})});assert.equal(bad.status,403);
  assert.equal((await get("/api/personal",cookie)).status,realMode?200:404);
  const read=await post("/mcp",{jsonrpc:"2.0",id:1,method:"tools/list"},cookie);assert.equal(read.status,401);
+ assert.doesNotMatch(read.headers.get("www-authenticate"),/invalid_token/);
+ const invalidBearer=await mf.dispatchFetch(origin+"/mcp",{method:"POST",headers:{authorization:"Bearer fictional-invalid-token","content-type":"application/json"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/list"})});assert.equal(invalidBearer.status,401);assert.match(invalidBearer.headers.get("www-authenticate"),/error="invalid_token"/);
+
  const loc=new URL(loginReply.url,origin);
  assert.equal(loc.pathname,"/consent");
  const checklist=await get(setupPath,cookie);assert.equal(checklist.status,200);const choice=await checklist.json();assert.equal(choice.collection,false);assert.equal(choice.sharing,false);assert.equal(choice.ready,grokMode);if(realMode&&!grokMode)assert.equal(choice.hasJournal,false);
@@ -78,6 +81,13 @@ try{
  if(!claudeMode&&!grokMode)assert.notEqual((await redeem({})).status,200);
  const exchange=await redeem((claudeMode||grokMode)?{}:{client_assertion_type:"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",client_assertion:await signedAssertion()});
  assert.equal(exchange.status,200,await exchange.clone().text());const tokens=await exchange.json();
+ assert.equal(tokens.expires_in,3600);assert.ok(tokens.refresh_token);
+ const renew=await mf.dispatchFetch(tokenUrl,{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({grant_type:"refresh_token",client_id:client,refresh_token:tokens.refresh_token,...((claudeMode||grokMode)?{}:{client_assertion_type:"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",client_assertion:await signedAssertion()})})});
+ assert.equal(renew.status,200,await renew.clone().text());const renewed=await renew.json();assert.equal(renewed.expires_in,3600);assert.ok(renewed.refresh_token&&renewed.refresh_token!==tokens.refresh_token);
+ // Use renewed tokens for the remaining access, cross-account, and revocation checks.
+ tokens.access_token=renewed.access_token;tokens.refresh_token=renewed.refresh_token;
+ console.log("PASS: 60-minute OAuth access and noninteractive rotating refresh");
+
  const tool=(path,token,method,params)=>mf.dispatchFetch(origin+path,{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+token},body:JSON.stringify({jsonrpc:"2.0",id:1,method,params})});
  const listed=await tool("/mcp",tokens.access_token,"tools/list",{});assert.equal(listed.status,200,await listed.clone().text());const catalog=(await listed.json()).result.tools;assert.equal(catalog.length,realMode?2:15);
  if(grokMode){assert.deepEqual(catalog.map(t=>t.name).sort(),["get_demo_records","get_demo_summary"]);const denied=await tool("/mcp",tokens.access_token,"tools/call",{name:"get_my_personal_records",arguments:{}});assert.ok((await denied.json()).error);const deniedWrite=await tool("/mcp",tokens.access_token,"tools/call",{name:"log_my_personal_record",arguments:{}});assert.ok((await deniedWrite.json()).error);const primary=await mf.getD1Database("AWG_DB","awg");assert.equal((await primary.prepare("SELECT COUNT(*) n FROM personal_journals").first()).n,0);assert.equal((await primary.prepare("SELECT COUNT(*) n FROM personal_assistant_grants").first()).n,0);assert.equal((await post("/api/personal",{action:"accept_collection",policyVersion:"personal-2026-12-31-v2",adultSelf:true,usResident:true},cookie)).status,200);
