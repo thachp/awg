@@ -8,6 +8,7 @@ mod controls;
 #[cfg(target_arch = "wasm32")]
 mod personal;
 mod personal_model;
+mod preferences;
 #[cfg(target_arch = "wasm32")]
 mod privacy;
 mod report;
@@ -317,6 +318,7 @@ mod runtime {
             "/api/session"
                 | "/api/pilot"
                 | "/api/personal"
+                | "/api/preferences"
                 | "/mcp"
                 | "/mcp/demo"
                 | "/mcp/connection-check"
@@ -384,6 +386,43 @@ mod runtime {
                 return response("Method not allowed", "text/plain", 405);
             }
             return response(&json!({"resource":"https://awg.dev/mcp","authorization_servers":[issuer],"scopes_supported":["openid"],"bearer_methods_supported":["header"]}).to_string(),"application/json",200);
+        }
+        if path == "/api/preferences" {
+            if req
+                .headers()
+                .get("Origin")?
+                .is_some_and(|o| o != "https://awg.dev")
+                || (req.method() == Method::Post
+                    && req.headers().get("Origin")?.as_deref() != Some("https://awg.dev"))
+            {
+                return response("{\"error\":\"Origin rejected\"}", "application/json", 403);
+            }
+            let mut identity = None;
+            match verified_session(&req, &env, false, &mut identity).await {
+                Ok("verified") => {
+                    let actor = identity
+                        .as_ref()
+                        .and_then(|i| i["sub"].as_str())
+                        .ok_or_else(|| Error::RustError("Missing identity".into()))?;
+                    if limited(&env, format!("prefs:{}", crate::privacy::owner_hash(actor))).await?
+                    {
+                        return rate_response();
+                    }
+                    let db = env.d1("AWG_DB")?;
+                    let (status, v) = crate::preferences::web(&mut req, &db, actor).await?;
+                    return response(&v.to_string(), "application/json", status);
+                }
+                Ok(_) => {
+                    return response("{\"error\":\"Sign in required\"}", "application/json", 401)
+                }
+                Err(_) => {
+                    return response(
+                        "{\"error\":\"Identity verification unavailable\"}",
+                        "application/json",
+                        503,
+                    )
+                }
+            }
         }
         if path == "/api/pilot" || path == "/api/personal" {
             if req

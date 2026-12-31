@@ -66,7 +66,7 @@ fn rpc(id: &Value, v: Value) -> Option<Value> {
     )
 }
 fn entry_schema() -> Value {
-    json!({"type":"object","properties":{"kind":{"type":"string","enum":personal_model::KINDS},"at":{"type":"string","description":"Exact user-reported RFC3339 date/time including time zone"},"value":{"type":"number"},"unit":{"type":"string"},"systolic":{"type":"number"},"diastolic":{"type":"number"},"text":{"type":"string","maxLength":600},"location":{"type":"string","maxLength":120},"status":{"type":"string"},"note":{"type":"string","maxLength":600},"idempotencyKey":{"type":"string","description":"Random UUID, reused only for retries of the exact same event"}},"required":["kind","at","idempotencyKey"],"additionalProperties":false})
+    json!({"type":"object","properties":{"kind":{"type":"string","enum":personal_model::KINDS},"at":{"type":"string","description":"Exact user-reported RFC3339 date/time including offset"},"timezone":{"type":"string","description":"Optional original IANA timezone, only when known; must agree with supplied offset"},"value":{"type":"number"},"unit":{"type":"string"},"systolic":{"type":"number"},"diastolic":{"type":"number"},"text":{"type":"string","maxLength":600},"location":{"type":"string","maxLength":120},"status":{"type":"string"},"note":{"type":"string","maxLength":600},"idempotencyKey":{"type":"string","description":"Random UUID, reused only for retries of the exact same event"}},"required":["kind","at","idempotencyKey"],"additionalProperties":false})
 }
 pub fn tools(fixture: bool) -> Vec<Value> {
     let mut list = vec![
@@ -106,7 +106,7 @@ async fn page(
     let source = if client.is_some() { "mcp" } else { "web" };
     let op = if include_voided { "export" } else { "read" };
     let off = off.to_string();
-    let res=db.batch(vec![q(db,&format!("SELECT 1 AS allowed WHERE {where_sql}"),&[h,VERSION,c])?,q(db,&format!("SELECT resource_json,voided_at FROM personal_records WHERE owner_hash=?1 AND {where_sql} {} ORDER BY effective_at DESC,resource_id LIMIT 101 OFFSET CAST(?4 AS INTEGER)",if include_voided{""}else{"AND voided_at IS NULL"}),&[h,VERSION,c,&off])?,q(db,&format!("INSERT INTO personal_audit(owner_hash,source,operation,recipient_ref) SELECT ?1,?4,?5,NULLIF(?3,'') WHERE {where_sql}"),&[h,VERSION,c,source,op])?]).await?;
+    let res=db.batch(vec![q(db,&format!("SELECT 1 AS allowed WHERE {where_sql}"),&[h,VERSION,c])?,q(db,&format!("SELECT resource_json,voided_at FROM personal_records WHERE owner_hash=?1 AND {where_sql} {} ORDER BY julianday(effective_at) DESC,resource_id LIMIT 101 OFFSET CAST(?4 AS INTEGER)",if include_voided{""}else{"AND voided_at IS NULL"}),&[h,VERSION,c,&off])?,q(db,&format!("INSERT INTO personal_audit(owner_hash,source,operation,recipient_ref) SELECT ?1,?4,?5,NULLIF(?3,'') WHERE {where_sql}"),&[h,VERSION,c,source,op])?]).await?;
     if res[0].results::<Value>()?.is_empty() {
         return Ok(error("Personal journal access not approved. Review collection and ChatGPT permissions in the dashboard."));
     }

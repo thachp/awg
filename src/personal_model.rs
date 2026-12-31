@@ -1,5 +1,5 @@
 //! Validated patient-reported entries; never infer a value or diagnosis.
-use chrono::DateTime;
+use chrono::{DateTime, Offset, SecondsFormat, Utc};
 use serde_json::{json, Value};
 pub const KINDS: &[&str] = &[
     "pain",
@@ -53,6 +53,7 @@ pub fn make(a: &Value, id: &str, journal: &str) -> Result<(String, String, Value
             k.as_str(),
             "kind"
                 | "at"
+                | "timezone"
                 | "value"
                 | "unit"
                 | "systolic"
@@ -73,7 +74,21 @@ pub fn make(a: &Value, id: &str, journal: &str) -> Result<(String, String, Value
     let time = text(a, "at", 45)?;
     let dt = DateTime::parse_from_rfc3339(time)
         .map_err(|_| "Provide an RFC3339 timestamp including timezone")?;
-    let time = dt.to_rfc3339();
+    // Preserve the reported timestamp separately; UTC is used for ordered storage.
+    let original_time = time.to_owned();
+    let timezone = if a.get("timezone").is_some() {
+        let zone = text(a, "timezone", 80)?;
+        let tz: chrono_tz::Tz = zone.parse().map_err(|_| "Choose a valid IANA timezone")?;
+        if dt.with_timezone(&tz).offset().fix() != *dt.offset() {
+            return Err("Timezone disagrees with reported offset");
+        }
+        Some(zone)
+    } else {
+        None
+    };
+    let time = dt
+        .with_timezone(&Utc)
+        .to_rfc3339_opts(SecondsFormat::Nanos, true);
     let subject = json!({"reference":format!("Patient/{journal}")});
     let mut r = json!({"resourceType":"Observation","id":id,"status":"final","subject":subject,"effectiveDateTime":time,"meta":{"tag":[{"system":"https://awg.dev/codes/data-mode","code":"patient-reported","display":"Patient reported"}]}});
     match k {
@@ -101,13 +116,15 @@ pub fn make(a: &Value, id: &str, journal: &str) -> Result<(String, String, Value
                 ("weight", "kg") => (0.1, 1000., "29463-7", "Body weight", "kg"),
                 ("weight", "lb") => (0.1, 2205., "29463-7", "Body weight", "[lb_av]"),
                 ("height", "cm") => (1., 300., "8302-2", "Body height", "cm"),
+                ("height", "ft") => (0.1, 10., "8302-2", "Body height", "[ft_i]"),
                 ("height", "in") => (1., 120., "8302-2", "Body height", "[in_i]"),
                 ("heart_rate", "bpm") => (1., 350., "8867-4", "Heart rate", "/min"),
                 ("temperature", "C") => (20., 50., "8310-5", "Body temperature", "Cel"),
                 ("temperature", "F") => (68., 122., "8310-5", "Body temperature", "[degF]"),
                 ("oxygen_saturation", "%") => (0., 100., "2708-6", "Oxygen saturation", "%"),
-                ("blood_glucose", "mg/dL") => (0., 2000., "2339-0", "Glucose", "mg/dL"),
-                ("blood_glucose", "mmol/L") => (0., 110., "", "Blood glucose", "mmol/L"),
+                ("blood_glucose", "mg/dL") => (0., 2000., "15074-8", "Glucose", "mg/dL"),
+                ("blood_glucose", "mmol/L") => (0., 110., "15074-8", "Blood glucose", "mmol/L"),
+                ("fluid", "fl oz") => (0., 169.1, "", "Fluid intake", "[foz_us]"),
                 ("fluid", "mL") => (0., 5000., "", "Fluid intake", "mL"),
                 _ => return Err("Unsupported measurement unit"),
             };
@@ -116,7 +133,18 @@ pub fn make(a: &Value, id: &str, journal: &str) -> Result<(String, String, Value
             } else {
                 coded(code, label)
             };
-            r["valueQuantity"] = qty(num(a, "value", lo, hi)?, unit, ucum)
+            let original = num(a, "value", lo, hi)?;
+            let (normalized, canonical, canonical_code) = match (k, unit) {
+                ("weight", "lb") => (original * 0.45359237, "kg", "kg"),
+                ("height", "in") => (original * 2.54, "cm", "cm"),
+                ("height", "ft") => (original * 30.48, "cm", "cm"),
+                ("temperature", "F") => ((original - 32.) * 5. / 9., "C", "Cel"),
+                ("blood_glucose", "mg/dL") => (original / 18.0182, "mmol/L", "mmol/L"),
+                ("fluid", "fl oz") => (original * 29.5735295625, "mL", "mL"),
+                _ => (original, unit, ucum),
+            };
+            r["valueQuantity"] = qty(normalized, canonical, canonical_code);
+            r["extension"] = json!([{"url":"https://awg.dev/fhir/StructureDefinition/original-quantity","valueQuantity":qty(original,unit,ucum)}]);
         }
         "condition" => {
             let status = text(a, "status", 25)?;
@@ -165,6 +193,17 @@ pub fn make(a: &Value, id: &str, journal: &str) -> Result<(String, String, Value
     if a.get("note").is_some() {
         r["note"] = json!([{"text":text(a,"note",600)?}]);
     }
+    let extensions = r
+        .as_object_mut()
+        .unwrap()
+        .entry("extension")
+        .or_insert(json!([]))
+        .as_array_mut()
+        .unwrap();
+    extensions.push(json!({"url":"https://awg.dev/fhir/StructureDefinition/original-timestamp","valueDateTime":original_time}));
+    if let Some(zone) = timezone {
+        extensions.push(json!({"url":"https://awg.dev/fhir/StructureDefinition/original-timezone","valueString":zone}));
+    }
     Ok((k.to_string(), time, r))
 }
 #[cfg(test)]
@@ -199,6 +238,43 @@ mod tests {
         assert!(make(&a, "r", "p").is_ok());
         a["at"] = json!("yesterday");
         assert!(make(&a, "r", "p").is_err());
+    }
+    #[test]
+    fn normalizes_without_losing_original() {
+        for (kind, unit, value, canonical, expected) in [
+            ("weight", "lb", 100., "kg", 45.359237),
+            ("height", "ft", 6., "cm", 182.88),
+            ("height", "in", 70., "cm", 177.8),
+            ("temperature", "F", 98.6, "C", 37.),
+            ("blood_glucose", "mg/dL", 180.182, "mmol/L", 10.),
+            ("fluid", "fl oz", 10., "mL", 295.735295625),
+        ] {
+            let mut a = base(kind);
+            a["unit"] = json!(unit);
+            a["value"] = json!(value);
+            a["timezone"] = json!("America/Los_Angeles");
+            let (_, t, r) = make(&a, "test", "test").unwrap();
+            assert_eq!(t, "2026-12-31T01:00:00.000000000Z");
+            assert_eq!(r["valueQuantity"]["unit"], canonical);
+            assert!((r["valueQuantity"]["value"].as_f64().unwrap() - expected).abs() < 1e-8);
+            assert_eq!(r["extension"][0]["valueQuantity"]["value"], value);
+            assert_eq!(
+                r["extension"][1]["valueDateTime"],
+                "2026-12-30T17:00:00-08:00"
+            );
+            assert_eq!(r["extension"][2]["valueString"], "America/Los_Angeles");
+        }
+    }
+    #[test]
+    fn timezone_must_match_reported_offset() {
+        let mut a = base("journal");
+        a["text"] = json!("fictional");
+        a["timezone"] = json!("America/New_York");
+        assert!(make(&a, "r", "j").is_err());
+        a["timezone"] = json!("Not/AZone");
+        assert!(make(&a, "r", "j").is_err());
+        a["timezone"] = json!("America/Los_Angeles");
+        assert!(make(&a, "r", "j").is_ok());
     }
     #[test]
     fn condition_needs_status() {
