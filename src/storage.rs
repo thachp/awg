@@ -128,8 +128,11 @@ async fn log(
 }
 async fn workspace(db: &D1Database, actor: &str) -> Result<Value> {
     let shared = crate::controls::shared_workspaces(db, actor).await?;
+    let consent = crate::privacy::consent(db, actor).await?;
     let Some(p) = patient(db, actor).await? else {
-        return Ok(json!({"profile":false,"synthetic":true,"accountRef":actor,"shared":shared}));
+        return Ok(
+            json!({"profile":false,"synthetic":true,"accountRef":actor,"shared":shared,"privacyConsent":consent}),
+        );
     };
     let r = read(db, actor, &p, None).await?;
     audit(db, actor, &p, "web", "audit.read", "success").await?;
@@ -177,7 +180,7 @@ async fn workspace(db: &D1Database, actor: &str) -> Result<Value> {
 
     let auto_import=q(db,"SELECT auto_import FROM patient_import_settings WHERE patient_id=?2 AND EXISTS(SELECT 1 FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='owner' AND can_read=1 AND revoked_at IS NULL)",&[actor,&p])?.first::<i64>(Some("auto_import")).await?.unwrap_or(1)==1;
     Ok(
-        json!({"profile":true,"synthetic":true,"records":r["records"],"audit":audit,"clients":clients,"imports":imports,"autoImport":auto_import,"report":report,"trackerPreferences":preferences,"accountRef":actor,"shared":shared,"caregivers":caregivers,"voided":voided}),
+        json!({"profile":true,"synthetic":true,"records":r["records"],"audit":audit,"clients":clients,"imports":imports,"autoImport":auto_import,"report":report,"trackerPreferences":preferences,"accountRef":actor,"shared":shared,"caregivers":caregivers,"voided":voided,"privacyConsent":consent}),
     )
 }
 pub async fn web(
@@ -235,10 +238,18 @@ pub async fn web(
             | "reject_import"
             | "request_deletion"
             | "set_client_permission"
+            | "set_consent"
     );
     if changes_authority {
         let next = crate::privacy::begin(ledger, epoch, actor, action).await?;
-        let result = if action == "request_deletion" {
+        let result = if action == "set_consent" {
+            let (code, data) = crate::privacy::set_consent(db, actor, &v).await?;
+            if code == 200 {
+                (200, workspace(db, actor).await?)
+            } else {
+                (code, data)
+            }
+        } else if action == "request_deletion" {
             if v.as_object().is_some_and(|o| o.len() == 2)
                 && v["confirm"] == "DELETE TEST WORKSPACE"
             {
@@ -262,6 +273,10 @@ pub async fn web(
 async fn web_action(db: &D1Database, actor: &str, v: &Value) -> Result<(u16, Value)> {
     let action = v["action"].as_str().unwrap_or("");
     if action == "create_profile" && v.as_object().is_some_and(|o| o.len() == 1) {
+        let c = crate::privacy::consent(db, actor).await?;
+        if c["collection"] != "accepted" && c["collection"] != "legacy_preview" {
+            return Ok(denied("Accept fictional collection consent first"));
+        }
         create(db, actor).await?;
         return Ok((200, workspace(db, actor).await?));
     }
@@ -276,6 +291,9 @@ async fn web_action(db: &D1Database, actor: &str, v: &Value) -> Result<(u16, Val
     if action == "read_shared" && v.as_object().is_some_and(|o| o.len() == 2) {
         let p = v["patientId"].as_str().unwrap_or("");
         let records = crate::controls::read_shared(db, actor, p).await?;
+        if records.get("error").is_none() {
+            q(db,"INSERT INTO disclosure_events(patient_id,recipient_kind,recipient_ref,operation) VALUES (?1,'caregiver',?2,'read_shared')",&[p,actor])?.run().await?;
+        }
         return Ok((
             if records.get("error").is_some() {
                 403
@@ -288,6 +306,34 @@ async fn web_action(db: &D1Database, actor: &str, v: &Value) -> Result<(u16, Val
     let Some(p) = patient(db, actor).await? else {
         return Ok(denied("Create a test workspace first"));
     };
+    let c = crate::privacy::consent(db, actor).await?;
+    if matches!(
+        action,
+        "approve_client" | "create_caregiver_invite" | "set_client_permission"
+    ) && c["sharing"] != "accepted"
+        && c["sharing"] != "legacy_preview"
+    {
+        return Ok(denied("Accept separate sharing consent first"));
+    }
+    if c["collection"] != "accepted"
+        && c["collection"] != "legacy_preview"
+        && matches!(
+            action,
+            "log_sample"
+                | "correct_record"
+                | "void_record"
+                | "preview_import"
+                | "commit_import"
+                | "auto_import"
+                | "approve_import"
+                | "set_auto_import"
+                | "set_client_permission"
+                | "approve_client"
+                | "create_caregiver_invite"
+        )
+    {
+        return Ok(denied("Collection consent is not active"));
+    }
     match action {
         "correct_record" | "void_record" => {
             let result =
@@ -295,6 +341,32 @@ async fn web_action(db: &D1Database, actor: &str, v: &Value) -> Result<(u16, Val
             if result.get("error").is_some() {
                 return Ok((409, result));
             }
+        }
+        "privacy_access_report" if v.as_object().is_some_and(|o| o.len() == 1) => {
+            let mut exported = crate::controls::export(db, actor, &p, None).await?;
+            if exported.get("error").is_some() {
+                return Ok((403, exported));
+            }
+            let recipients=q(db,"SELECT recipient_kind,recipient_ref,min(at) AS first_disclosed,max(at) AS last_disclosed,count(*) AS events FROM disclosure_events WHERE patient_id=?1 GROUP BY recipient_kind,recipient_ref ORDER BY first_disclosed LIMIT 1001",&[&p])?.all().await?.results::<Value>()?;
+            if recipients.len() > 1000 {
+                return Ok((
+                    409,
+                    json!({"error":"Disclosure history exceeds preview export limit; contact privacy@awg.dev"}),
+                ));
+            }
+            let hash = crate::privacy::owner_hash(actor);
+            let choices=q(db,"SELECT choice,state,policy_version,at FROM consumer_consent_events WHERE owner_hash=?1 ORDER BY id LIMIT 1001",&[&hash])?.all().await?.results::<Value>()?;
+            if choices.len() > 1000 {
+                return Ok((
+                    409,
+                    json!({"error":"Consent history exceeds preview export limit; contact privacy@awg.dev"}),
+                ));
+            }
+            exported["disclosureRecipients"] = json!(recipients);
+            exported["consentHistory"] = json!(choices);
+            exported["serviceProviders"] = json!([{"name":"Cloudflare","contact":"https://www.cloudflare.com/privacypolicy/"},{"name":"Clerk","contact":"https://clerk.com/legal/privacy"}]);
+            exported["disclosureNote"]=json!("Only disclosures recorded after this feature launched are listed. Recipient references are account or OAuth client identifiers, not verified provider contact details. Contact privacy@awg.dev for a complete manual rights request.");
+            return Ok((200, exported));
         }
         "export_records" if v.as_object().is_some_and(|o| o.len() == 1) => {
             return Ok((200, crate::controls::export(db, actor, &p, None).await?))
@@ -476,7 +548,28 @@ pub async fn private_mcp(
             json!({"jsonrpc":"2.0","id":input["id"],"result":{"isError":true,"content":[{"type":"text","text":"Workspace deletion requested; access blocked"}]}}),
         ));
     }
+    let consent = crate::privacy::consent(db, actor).await?;
+    if input["method"] == "tools/call"
+        && consent["sharing"] != "accepted"
+        && consent["sharing"] != "legacy_preview"
+    {
+        crate::privacy::unchanged(db, ledger, epoch).await?;
+        return Ok(Some(
+            json!({"jsonrpc":"2.0","id":input["id"],"result":{"isError":true,"content":[{"type":"text","text":"Separate sharing consent is not active"}]}}),
+        ));
+    }
     let result = mcp(db, identity, input).await?;
+    if input["method"] == "tools/call"
+        && result
+            .as_ref()
+            .is_some_and(|r| r["result"]["isError"] == false)
+    {
+        let client = identity["client_id"].as_str().unwrap_or("");
+        let op = input["params"]["name"].as_str().unwrap_or("");
+        if let Some(p) = patient(db, actor).await? {
+            q(db,"INSERT INTO disclosure_events(patient_id,recipient_kind,recipient_ref,operation) VALUES (?1,'assistant',?2,?3)",&[&p,client,op])?.run().await?;
+        }
+    }
     crate::privacy::unchanged(db, ledger, epoch).await?;
     Ok(result)
 }

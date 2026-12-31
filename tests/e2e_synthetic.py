@@ -72,7 +72,12 @@ try:
   assert api(bad,path='/api/session')[0]==401
  print('Tampered payload, signature and algorithm rejected',flush=True)
  assert call(ct,path='/api/session')['authenticated']
+ call(ot,{'action':'create_profile'},expected=403)
+ assert call(ot,{'action':'set_consent','choice':'collection','state':'accepted','version':'preview-2026-12-30'})['privacyConsent']['collection']=='accepted'
  assert call(ot,{'action':'create_profile'})['profile']
+ call(ot,{'action':'create_caregiver_invite','recipient':caregiver},expected=403)
+ assert call(ot,{'action':'set_consent','choice':'sharing','state':'accepted','version':'preview-2026-12-30'})['privacyConsent']['sharing']=='accepted'
+ print('New workspace requires collection consent; sharing requires separate choice',flush=True)
  assert call(ct)['profile']==False
  key=str(uuid.uuid4())
  result=call(ot,{'action':'log_sample','kind':'pain','idempotencyKey':key})
@@ -116,6 +121,21 @@ try:
  call(ct,{'action':'accept_caregiver_invite','code':code},expected=400)
  assert call(ct)['shared']==[]
  print('Revoked caregiver denied immediately, and old invite cannot regrant access',flush=True)
+ # Withdrawal blocks future collection and preserves access/export.
+ withdrawn=call(ot,{'action':'set_consent','choice':'collection','state':'withdrawn','version':'preview-2026-12-30'})
+ assert withdrawn['privacyConsent']['collection']=='withdrawn'
+ call(ot,{'action':'log_sample','kind':'pain','idempotencyKey':str(uuid.uuid4())},expected=403)
+ privacy=call(ot,{'action':'privacy_access_report'})
+ assert privacy['consentHistory'] and privacy['disclosureRecipients']
+ call(ot,{'action':'set_consent','choice':'collection','state':'accepted','version':'preview-2026-12-30'})
+ # Obtain an explicit new grant, then withdraw sharing and verify it does not auto-regrant.
+ inv=call(ot,{'action':'create_caregiver_invite','recipient':caregiver})['inviteCode']
+ call(ct,{'action':'accept_caregiver_invite','code':inv})
+ call(ot,{'action':'set_consent','choice':'sharing','state':'withdrawn','version':'preview-2026-12-30'})
+ call(ct,{'action':'read_shared','patientId':patient},expected=403)
+ call(ot,{'action':'set_consent','choice':'sharing','state':'accepted','version':'preview-2026-12-30'})
+ call(ct,{'action':'read_shared','patientId':patient},expected=403)
+ print('Collection withdrawal, separate sharing withdrawal, disclosure access report and no automatic regrant passed',flush=True)
  # Obtain an explicit new grant, then request deletion only for the isolated fixture.
  invited=call(ot,{'action':'create_caregiver_invite','recipient':caregiver})['inviteCode']
  call(ct,{'action':'accept_caregiver_invite','code':invited})

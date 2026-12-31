@@ -480,6 +480,7 @@ mod runtime {
             "/" => public_page(include_str!("../web/pages/home.html")),
             "/terms" | "/terms-of-service" => public_page(include_str!("../web/pages/terms.html")),
             "/privacy" | "/privacy-policy" => public_page(include_str!("../web/pages/privacy.html")),
+            "/consumer-health-privacy" => public_page(include_str!("../web/pages/consumer-health-privacy.html")),
             "/dashboard" => response(include_str!("../web/dist/index.html"),"text/html; charset=utf-8",200),
             "/assets/connect.js" => response(include_str!("../web/pages/connect.js"),"text/javascript; charset=utf-8",200),
             "/assets/style.css" => response(include_str!("../web/dist/assets/style.css"),"text/css; charset=utf-8",200),

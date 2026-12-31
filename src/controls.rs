@@ -267,6 +267,14 @@ pub async fn accept_invite(db: &D1Database, actor: &str, code: &str) -> Result<V
         return Ok(error("Invalid or expired invitation"));
     }
     let h = hash(code);
+    let owner=q(db,"SELECT owner_subject FROM caregiver_invites WHERE token_hash=?1 AND recipient_subject=?2 AND status='pending'",&[&h,actor])?.first::<String>(Some("owner_subject")).await?;
+    let Some(owner) = owner else {
+        return Ok(error("Invalid, expired or revoked invitation"));
+    };
+    let c = crate::privacy::consent(db, &owner).await?;
+    if c["sharing"] != "accepted" && c["sharing"] != "legacy_preview" {
+        return Ok(error("Sharing consent is not active"));
+    }
     let gate="i.token_hash=?2 AND i.recipient_subject=?1 AND i.status='pending' AND julianday(i.expires_at)>julianday('now') AND EXISTS(SELECT 1 FROM patients p JOIN patient_grants g ON p.id=g.patient_id WHERE p.id=i.patient_id AND p.owner_subject=i.owner_subject AND g.actor_subject=i.owner_subject AND g.role='owner' AND g.revoked_at IS NULL)";
     let result=db.batch(vec![
  q(db,&format!("INSERT INTO patient_grants(patient_id,actor_subject,role,can_read,can_record) SELECT i.patient_id,?1,'caregiver',1,0 FROM caregiver_invites i WHERE {gate} ON CONFLICT(patient_id,actor_subject) DO UPDATE SET role='caregiver',can_read=1,can_record=0,revoked_at=NULL WHERE patient_grants.role='caregiver'"),&[actor,&h])?,
@@ -306,6 +314,16 @@ pub async fn read_shared(db: &D1Database, actor: &str, p: &str) -> Result<Value>
     let check=q(db,"SELECT 1 AS permitted FROM patient_grants WHERE patient_id=?2 AND actor_subject=?1 AND role='caregiver' AND can_read=1 AND revoked_at IS NULL",&[actor,p])?.first::<Value>(None).await?;
     if check.is_none() {
         return Ok(error("Access denied"));
+    }
+    let owner = q(db, "SELECT owner_subject FROM patients WHERE id=?1", &[p])?
+        .first::<String>(Some("owner_subject"))
+        .await?;
+    let Some(owner) = owner else {
+        return Ok(error("Access denied"));
+    };
+    let c = crate::privacy::consent(db, &owner).await?;
+    if c["sharing"] != "accepted" && c["sharing"] != "legacy_preview" {
+        return Ok(error("Sharing consent is not active"));
     }
     read(db, actor, p, None).await
 }

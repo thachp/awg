@@ -3,7 +3,7 @@
 **Status:** Synthetic preview deployed at awg.dev with authenticated fictional workspaces and sample tracking, including review-first fixture import. Real patient records and general text/file import are not enabled.
 
 ## 1. Product vision
-A patient-owned chronic health journal, inspired by Wilhelmina. People record their lived experience through ordinary conversation or a simple website, see patterns across conditions, and privately share useful reports with their care team. The system organizes and summarizes their records; it does not diagnose, prescribe, or make treatment decisions.
+A direct-to-consumer, person-owned personal wellness journey journal operated by OM.NETWORK LLC, inspired by Wilhelmina. AWG is not a healthcare provider service, a provider EHR, or a diagnostic or treatment system. People record their lived experience through ordinary conversation or a simple website, see patterns across conditions, and privately share useful reports with their care team. The system organizes and summarizes their records; it does not diagnose, prescribe, or make treatment decisions.
 
 **Users:** adults managing one or more chronic conditions, invited caregivers, and clinician report recipients. No clinician account required for a securely shared snapshot. Start with a small consenting adult pilot and synthetic data during development.
 
