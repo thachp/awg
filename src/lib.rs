@@ -902,6 +902,11 @@ mod runtime {
         }
         match path.as_str() {
             "/" => public_page(include_str!("../web/pages/home.html")),
+            "/llms.txt" => response(
+                include_str!("../web/pages/llms.txt"),
+                "text/plain; charset=utf-8",
+                200,
+            ),
             "/terms" | "/terms-of-service" => public_page(include_str!("../web/pages/terms.html")),
             "/privacy" | "/privacy-policy" => {
                 public_page(include_str!("../web/pages/privacy.html"))

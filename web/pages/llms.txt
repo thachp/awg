@@ -1,0 +1,25 @@
+# AWG — Your wellness journal
+
+> A Wellness Guide (AWG) is a private, direct-to-consumer journal for U.S. adults recording their own wellness observations. It helps people track symptoms, pain, measurements, medication use, and daily events, review trends, and prepare for conversations with their care team.
+
+AWG is a personal tracking tool, not a healthcare provider, diagnostic system, or emergency service. Users may log observations directly in their web journal or connect an authorized AI assistant using the Model Context Protocol (MCP).
+
+### Connect an assistant
+
+- Private journal MCP endpoint: https://awg.dev/mcp (OAuth; remote MCP over HTTP).
+- Public fictional demo: https://awg.dev/mcp/demo (no authentication; read-only).
+- Private access is supported for ChatGPT and Claude on accounts that allow custom MCP connections. Sign in, actively accept collection consent, review the assistant-specific privacy choices, and approve the desired read and write permissions.
+- Grok supports the fictional demo only, including when connected through OAuth. Other MCP clients can explore the public demo; private access requires a separately reviewed OAuth integration.
+- Discover available tools after connecting. Confirm that private tools and the intended permission are available before reading or recording real information. Never submit real health information to the demo.
+- Use the journal only for information the user wants to record or retrieve. Preserve original measurements and observation times when supplied; ask about missing or ambiguous details rather than inventing them.
+- Assistant sharing is optional and revocable. Revoking access prevents future journal access but does not erase copies already held by an assistant provider. Review that provider's privacy settings and terms before sharing.
+
+## Documentation
+
+- [AWG home and connection instructions](https://awg.dev/#connect): Setup guidance for supported assistants and the fictional demo.
+- [My Journal](https://awg.dev/dashboard): Sign in to manage observations, display preferences, privacy choices, and assistant permissions.
+- [Sample dashboard](https://awg.dev/demo): Explore fictional examples without signing in.
+- [Privacy policy](https://awg.dev/privacy): General privacy practices.
+- [Consumer health data privacy policy](https://awg.dev/consumer-health-privacy): Health data collection, sharing, and user rights.
+- [Personal journal privacy choices](https://awg.dev/personal-privacy): Personal journal and connected-assistant privacy information.
+- [Terms of service](https://awg.dev/terms): Conditions for using AWG.

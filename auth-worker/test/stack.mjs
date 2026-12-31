@@ -21,6 +21,10 @@ try{
  const get=(path,cookie)=> mf.dispatchFetch(origin+path,{headers:cookie?{cookie}:{}});
  const post=(path,body,cookie)=>mf.dispatchFetch(origin+path,{method:"POST",headers:{origin,"content-type":"application/json",...(cookie?{cookie}:{})},body:JSON.stringify(body)});
  assert.equal((await get("/health")).status,200);
+ const llms=await get("/llms.txt");assert.equal(llms.status,200);assert.match(llms.headers.get("content-type"),/^text\/plain/);const guide=await llms.text();assert.match(guide,/^# AWG/);assert.ok(guide.includes("https://awg.dev/mcp")&&guide.includes("https://awg.dev/mcp/demo"));assert.match(guide,/Grok supports the fictional demo only/);
+ assert.match(await (await get("/")).text(),/<link rel="describedby" href="\/llms.txt"/);
+ assert.equal((await post("/llms.txt",{})).status,405);
+
  const cryptoReadiness=await get("/health/crypto");assert.equal(cryptoReadiness.status,200);assert.deepEqual(await cryptoReadiness.json(),{status:"ok",synthetic_only:true});
  assert.equal((await get("/internal/verify")).status,404);
  assert.equal((await get("/api/session")).status,401);
