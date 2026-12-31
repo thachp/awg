@@ -188,7 +188,7 @@ mod runtime {
             "camera=(), microphone=(), geolocation=()",
         )?;
         let csp = if content_type.starts_with("text/html") {
-            "default-src 'none'; script-src 'self' https://dashing-jaguar-4868.clerk.accounts.dev https://challenges.cloudflare.com https://*.protect.clerk.com; connect-src 'self' https://dashing-jaguar-4868.clerk.accounts.dev https://*.protect.clerk.com:*; img-src 'self' https://img.clerk.com data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; frame-src https://challenges.cloudflare.com https://*.protect.clerk.com; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+            "default-src 'none'; script-src 'self' https://clerk.awg.dev https://challenges.cloudflare.com https://*.protect.clerk.com; connect-src 'self' https://clerk.awg.dev https://*.protect.clerk.com:*; img-src 'self' https://img.clerk.com data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; frame-src https://challenges.cloudflare.com https://*.protect.clerk.com; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
         } else {
             "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
         };

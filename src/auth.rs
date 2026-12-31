@@ -3,7 +3,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::Deserialize;
 use serde_json::Value;
-pub const ISSUER: &str = "https://dashing-jaguar-4868.clerk.accounts.dev";
+pub const ISSUER: &str = "https://clerk.awg.dev";
 #[derive(Deserialize)]
 pub struct Header {
     pub alg: String,
