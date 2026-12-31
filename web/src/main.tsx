@@ -5,6 +5,7 @@ import AuthPage, {AuthControls} from './AuthPages';
 import './styles.css';
 import {DisplayPreferencesProvider,useDisplayPreferences,displayDate,displayMeasurement,formatMeasurement,type Preferences} from './displayPreferences';
 import PersonalJournal from './PersonalJournal';
+import type {SettingsPanel} from './Modal';
 
 type View = 'all' | 'pain' | 'bp';
 type Quantity = { value: number; unit: string };
@@ -147,11 +148,12 @@ function PrivateWorkspace() {
   </section>
 }
 
-function SignedInWorkspaces(){ const [personalVisible,setPersonalVisible]=useState<boolean|null>(null); return <><PersonalJournal onAvailable={setPersonalVisible}/>{personalVisible===false&&<p className="notice">Personal journal collection is currently unavailable for this account.</p>}</> }
+function SignedInWorkspaces({panel,onPanelChange}:{panel:SettingsPanel|null;onPanelChange:(p:SettingsPanel|null)=>void}){ const [personalVisible,setPersonalVisible]=useState<boolean|null>(null); return <><PersonalJournal onAvailable={setPersonalVisible} panel={panel} onPanelChange={onPanelChange}/>{personalVisible===false&&<p className="notice">Personal journal collection is currently unavailable for this account.</p>}</> }
 
 function App() {
-  const {isSignedIn,user}=useAuth();
+  const {isSignedIn,isPending,user}=useAuth();
   const demo=window.location.pathname==='/demo';
+  const [panel,setPanel]=useState<SettingsPanel|null>(()=>{const p=new URLSearchParams(window.location.search).get('settings');return p==='display'||p==='privacy'||p==='data'||p==='export'||p==='history'||p==='delete'?p:null});
   const [view, setView] = useState<View>('all');
   const [records, setRecords] = useState<DemoRecord[]>([]);
   const [error, setError] = useState(false);
@@ -177,9 +179,9 @@ function App() {
   const latestBp = bp.at(-1)?.component?.map(c => c.valueQuantity.value).join('/');
   const filtered = obs.slice().reverse().filter(r => view === 'all' || (view === 'pain' && r.valueQuantity) || (view === 'bp' && r.component));
   if(!demo)return <>
-    <header><a className="brand" href="/"><div className="logo" aria-hidden="true">a<span>.</span></div><div><strong>AWG</strong><small>A Wellness Guide</small></div></a><nav aria-label="Primary navigation"><a href="/#connect">Connect assistant</a><a href="/consumer-health-privacy">Privacy</a></nav><AuthControls/></header>
+    <header><a className="brand" href="/"><div className="logo" aria-hidden="true">a<span>.</span></div><div><strong>AWG</strong><small>A Wellness Guide</small></div></a><nav aria-label="Primary navigation"><a href="#overview">Overview</a><a href="#conditions">Conditions</a><a href="#timeline">Timeline</a></nav><AuthControls onSettings={setPanel}/></header>
     <main><section><p className="eyebrow">YOUR HEALTH, IN CONTEXT</p><h1>Your personal wellness journal.</h1><p className="sub">Track your own health observations privately, at your own pace.</p></section>
-    {isSignedIn?<><SessionStatus/><DisplayPreferencesProvider key={user?.id}><SignedInWorkspaces/></DisplayPreferencesProvider></>:<article className="card"><h2>Start your journal</h2><p>Sign in or create an account, then review your privacy choices before adding entries.</p><div className="actions"><a className="button primary" href="/sign-in">Sign in</a><a className="button" href="/sign-up">Create account</a></div></article>}
+    {isPending?<p role="status">Loading your journal…</p>:isSignedIn?<><DisplayPreferencesProvider key={user?.id} open={panel==='display'} onClose={()=>setPanel(null)}><SignedInWorkspaces panel={panel} onPanelChange={setPanel}/></DisplayPreferencesProvider></>:<article className="card"><h2>Start your journal</h2><p>Sign in or create an account, then review your privacy choices before adding entries.</p><div className="actions"><a className="button primary" href="/sign-in">Sign in</a><a className="button" href="/sign-up">Create account</a></div></article>}
     <footer>AWG · A Wellness Guide <span>© 2026 AWG</span><a href="/terms">Terms of Service</a><a href="/privacy">Privacy Policy</a><a href="/consumer-health-privacy">Consumer Health Data Privacy Policy</a><a href="/demo">Fictional demo</a></footer></main>
   </>;
   return <>

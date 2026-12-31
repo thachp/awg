@@ -1,21 +1,29 @@
-import {useState,type FormEvent} from "react";
+import {useEffect,useRef,useState,type FormEvent} from "react";
 import {authClient,useAuth} from "./auth-client";
 import OAuthSetup from "./OAuthSetup";
+import Modal,{type SettingsPanel} from "./Modal";
 const query=new URLSearchParams(window.location.search);
 const oauthFlow=query.has("sig");
 const dashboard=()=>window.location.assign("/dashboard");
 const authHref=(p:string)=>p+(oauthFlow?window.location.search:"");
 function Mark(){return <div className="logo" aria-hidden="true">a<span>.</span></div>}
 function LockIcon(){return <svg viewBox="0 0 24 24" aria-hidden="true" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3"/><path d="M12 14v3"/></svg>}
+function AccountIcon(){return <svg viewBox="0 0 24 24" aria-hidden="true" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.8"><circle cx="12" cy="8" r="3.4"/><path d="M5 21v-3a7 7 0 0 1 14 0v3"/></svg>}
+function LogoutIcon(){return <svg viewBox="0 0 24 24" aria-hidden="true" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M10 3H4v18h6M10 12h11m-4-4 4 4-4 4"/></svg>}
 function KeyIcon(){return <svg viewBox="0 0 24 24" aria-hidden="true" width="19" height="19" fill="none" stroke="currentColor" strokeWidth="1.8"><circle cx="8" cy="9" r="4.5"/><path d="m11.3 12.3 9 9M16 17l3-3M18.5 19.5l3-3"/></svg>}
-export function AuthControls(){
+export function AuthControls({onSettings}:{onSettings?:(section:SettingsPanel)=>void}={}){
  const {isSignedIn,isPending,user}=useAuth(),[notice,setNotice]=useState(""),[busy,setBusy]=useState(false);
- const passkeys=authClient.useListPasskeys();
+ const passkeys=authClient.useListPasskeys(),menu=useRef<HTMLDetailsElement>(null),[securityOpen,setSecurityOpen]=useState(false);
+ function closeMenu(){if(menu.current)menu.current.open=false}
+ useEffect(()=>{function outside(e:MouseEvent){if(menu.current?.open&&!menu.current.contains(e.target as Node))closeMenu()}function escape(e:KeyboardEvent){if(e.key==="Escape"&&menu.current?.open){closeMenu();menu.current.querySelector("summary")?.focus()}}document.addEventListener("click",outside);document.addEventListener("keydown",escape);return()=>{document.removeEventListener("click",outside);document.removeEventListener("keydown",escape)}},[]);
+ function settings(section:SettingsPanel){closeMenu();if(onSettings)onSettings(section);else window.location.assign("/dashboard?settings="+section)}
  async function enroll(){setBusy(true);setNotice("");try{const r=await authClient.passkey.addPasskey({name:"My AWG passkey"});setNotice(r.error?"Passkey enrollment could not be completed.":"Passkey added. You can use it next time.");}catch{setNotice("Passkey enrollment cancelled or unavailable.")}finally{setBusy(false)}}
  if(isPending)return <span className="badge">Checking session…</span>;
  if(!isSignedIn)return <div className="auth-controls"><a className="button" href="/sign-in">Sign in</a><a className="button primary" href="/sign-up">Sign up</a></div>;
  const initials=(user?.name||"AWG member").split(/\s+/).slice(0,2).map(s=>s.charAt(0).toUpperCase()).join("");
- return <details className="profile-menu"><summary aria-label="Account menu"><span className="profile-avatar">{initials}</span><span className="profile-chevron">⌄</span></summary><div className="profile-dropdown"><strong>{user?.name||"AWG member"}</strong><small>{user?.email}</small><a href="/dashboard#display-preferences">Display preferences</a><button type="button" disabled={busy} onClick={()=>void enroll()}><KeyIcon/> Add a passkey</button>{passkeys.data?.length? <div className="passkey-list"><small>Saved passkeys</small>{passkeys.data.map(k=><div key={k.id}><span>{k.name||"Passkey"}</span><button type="button" disabled={busy} onClick={()=>{if(window.confirm("Remove this passkey? Confirm you have another way to sign in."))void authClient.passkey.deletePasskey({id:k.id}).then(r=>setNotice(r.error?"Could not remove passkey.":"Passkey removed."))}}>Remove</button></div>)}</div>:null}<a href="/privacy">Privacy policy</a><button type="button" onClick={()=>void authClient.signOut().then(dashboard)}>Sign out</button>{notice&&<p role="status">{notice}</p>}</div></details>;
+ return <><details ref={menu} className="profile-menu"><summary aria-label="Account menu"><span className="profile-avatar">{initials}</span><span className="profile-chevron">⌄</span></summary><div className="profile-dropdown"><div className="profile-identity"><strong>Your account</strong><small>{user?.name||"AWG member"}</small></div><button type="button" onClick={()=>settings('display')}><AccountIcon/> Display preferences</button><div className="profile-divider"/><p className="profile-section-label">JOURNAL</p><button type="button" onClick={()=>settings('privacy')}>Privacy &amp; assistant access</button><div className="profile-divider"/><p className="profile-section-label">ACCOUNT</p><button type="button" onClick={()=>{closeMenu();setNotice("");setSecurityOpen(true)}}><KeyIcon/> Sign-in &amp; passkeys</button><div className="profile-divider"/><p className="profile-section-label">DATA</p><button type="button" onClick={()=>settings('export')}>Export journal</button><button type="button" onClick={()=>settings('history')}>View access history</button><button className="menu-danger" type="button" onClick={()=>settings('delete')}>Permanently delete journal</button><div className="profile-divider"/><button type="button" onClick={()=>{closeMenu();void authClient.signOut().then(dashboard)}}><LogoutIcon/> Sign out</button></div></details>
+ {securityOpen&&<Modal title="Sign-in &amp; passkeys" description="Manage how you securely access your account." busy={busy} onClose={()=>setSecurityOpen(false)}><button className="button primary" type="button" disabled={busy} onClick={()=>void enroll()}><KeyIcon/> Add a passkey</button>{passkeys.data?.length?<div className="passkey-list"><h3>Saved passkeys</h3>{passkeys.data.map(k=><div key={k.id}><span>{k.name||"Passkey"}</span><button type="button" disabled={busy} onClick={()=>{if(window.confirm("Remove this passkey? Confirm you have another way to sign in."))void authClient.passkey.deletePasskey({id:k.id}).then(r=>setNotice(r.error?"Could not remove passkey.":"Passkey removed."))}}>Remove</button></div>)}</div>:<p>No saved passkeys.</p>}{notice&&<p role="status" className="notice">{notice}</p>}</Modal>}</>;
+
 }
 export default function AuthPage(){
  const path=window.location.pathname;
